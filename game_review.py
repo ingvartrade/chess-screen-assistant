@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+import chess
+
 from engine_worker import (
     eval_to_win_percent,
     game_accuracy_percent,
@@ -88,10 +90,21 @@ class GameReviewTracker:
     def __init__(self) -> None:
         self._evals: dict[str, CachedEval] = {}
         self._entries: list[MoveReviewEntry] = []
+        self._seed_starting_eval()
+
+    def _seed_starting_eval(self) -> None:
+        self._evals[chess.STARTING_FEN] = CachedEval(
+            score_cp=25,
+            mate=None,
+            score_text="+0.25",
+            best_uci="e2e4",
+            best_san="e4",
+        )
 
     def reset(self) -> None:
         self._evals.clear()
         self._entries.clear()
+        self._seed_starting_eval()
 
     def pop_last(self) -> None:
         if self._entries:

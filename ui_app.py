@@ -1834,15 +1834,23 @@ class ChessAssistantApp:
         self._update_history_view()
 
         if res.ok:
+            if res.applied_moves:
+                self._record_confirmed_moves_for_review(len(res.applied_moves))
             if res.recovered:
                 self._clear_hint_display()
                 self._refresh_board_view()
+            self._refresh_accuracy_display()
             self.detail_label.configure(text=res.message)
             if self._engine_ready and not self.tracker.is_game_over():
                 if self.tracker.is_player_turn():
                     self._request_engine_analysis()
                 else:
                     self._clear_hint_display()
+                    self.engine_worker.request_analysis(
+                        fen=self.tracker.get_fen(),
+                        movetime_ms=min(300, self.config.movetime_ms),
+                        eval_only=True,
+                    )
                     self._set_status("status_waiting_opponent", res.message)
             self._sync_mini_hud()
             return

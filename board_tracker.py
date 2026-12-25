@@ -433,7 +433,7 @@ class BoardTracker:
         if last_frame is not None:
             inter_sq_diff = compute_square_diff_matrix(last_frame, frame_bgr)
             max_inter_sq = float(np.max(inter_sq_diff))
-            if max_inter_sq > max(6.0, threshold * 0.50):
+            if max_inter_sq > max(9.0, threshold * 0.65):
                 with self._lock:
                     self._last_frame = frame_bgr.copy()
                     self._last_sync_matched = sync_matched
@@ -485,6 +485,27 @@ class BoardTracker:
                 if mismatch_now > 0 or max_square_diff >= threshold:
                     self._ambiguous_count += 1
                     if self._ambiguous_count >= confirm_req + 2:
+                        # Attempt automatic live self-recovery (1-2 missed moves) before asking user.
+                        if mismatch_now > 0 and not self._board.is_game_over():
+                            auto_seq = self._find_exact_occupancy_sequence_unlocked(
+                                self._board.copy(stack=False), cam_bb, max_depth=2
+                            )
+                            if auto_seq is not None:
+                                applied = self._push_sequence_unlocked(auto_seq, frame_bgr)
+                                self._last_sync_matched = 64
+                                last_uci, last_san = applied[-1]
+                                moves_str = ", ".join(f"{san} ({uci})" for uci, san in applied)
+                                logger.info("Live auto-recovered: %s | sync=64/64", moves_str)
+                                return TrackerEvent(
+                                    kind="move_confirmed",
+                                    move_uci=last_uci,
+                                    move_san=last_san,
+                                    confirmed_moves=applied,
+                                    confirm_count=confirm_req,
+                                    confirm_required=confirm_req,
+                                    sync_matched=64,
+                                    message=f"Автовосстановление хода: {moves_str}",
+                                )
                         return TrackerEvent(
                             kind="needs_verification",
                             sync_matched=sync_matched,
