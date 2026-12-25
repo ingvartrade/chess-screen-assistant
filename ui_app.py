@@ -16,10 +16,8 @@ from engine_worker import (
     AnalysisResult,
     EngineState,
     EngineWorker,
-    eval_to_win_percent,
-    game_accuracy_percent,
-    move_accuracy_percent,
 )
+from game_review import GameReviewTracker, MOVE_CATEGORIES
 from i18n import LANGUAGES, normalize_lang, tr
 from screen_capture import RegionSelectorOverlay, ScreenCapturer
 
@@ -357,12 +355,10 @@ class ChessAssistantApp:
         self._last_sync_matched = 64
         self._overlay: RegionSelectorOverlay | None = None
 
-        # Accuracy tracking state for the player's own moves.
-        self._player_move_accuracies: list[float] = []
-        self._pre_move_win_pct: float | None = None
-        self._pre_move_best_uci: str | None = None
-        self._pending_acc_eval_fen: str | None = None
-        self._pending_acc_win_before: float | None = None
+        # Full game review tracker (both White and Black).
+        self.review_tracker = GameReviewTracker()
+        self._review_win: tk.Toplevel | None = None
+        self._review_widgets: dict[str, object] = {}
 
         self._mini_win: tk.Toplevel | None = None
         self._mini_drag_x = 0
@@ -439,6 +435,27 @@ class ChessAssistantApp:
             "TNotebook.Tab",
             background=[("selected", COLORS["btn_hover"])],
             foreground=[("selected", COLORS["text"])],
+        )
+        style.configure(
+            "Review.Treeview",
+            background=COLORS["panel_alt"],
+            foreground=COLORS["text"],
+            fieldbackground=COLORS["panel_alt"],
+            borderwidth=0,
+            rowheight=24,
+            font=("Consolas", 9),
+        )
+        style.configure(
+            "Review.Treeview.Heading",
+            background=COLORS["panel"],
+            foreground=COLORS["text_muted"],
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Review.Treeview",
+            background=[("selected", COLORS["sync_btn"])],
+            foreground=[("selected", "#FFFFFF")],
         )
 
     def _build_ui(self) -> None:
@@ -780,7 +797,18 @@ class ChessAssistantApp:
         self.analyse_now_btn.grid(row=3, column=1, sticky="ew", padx=(4, 0), pady=(0, 6))
 
         self.new_game_btn = self._make_button(controls, "", self._new_game, pady=6)
-        self.new_game_btn.grid(row=4, column=0, columnspan=2, sticky="ew")
+        self.new_game_btn.grid(row=4, column=0, sticky="ew", padx=(0, 4))
+
+        self.review_btn = self._make_button(
+            controls,
+            "",
+            self._open_review_window,
+            bg="#343D4B",
+            hover_bg="#424E60",
+            fg="#FFFFFF",
+            pady=6,
+        )
+        self.review_btn.grid(row=4, column=1, sticky="ew", padx=(4, 0))
 
         # Tabs: History & Settings
         self.tabs = ttk.Notebook(right)
@@ -1178,8 +1206,11 @@ class ChessAssistantApp:
         self._mini_move_san.configure(text=self.best_move_san_label.cget("text"))
         self._mini_move_uci.configure(text=self.best_move_uci_label.cget("text"))
         self._mini_eval.configure(text=self.eval_label.cget("text"))
-        avg_acc = game_accuracy_percent(self._player_move_accuracies)
-        self._mini_acc.configure(text=f"{avg_acc:.0f}%" if avg_acc is not None else "")
+        is_white = self.config.player_color == "white"
+        summary = self.review_tracker.get_side_summary(is_white)
+        self._mini_acc.configure(
+            text=f"{summary.accuracy:.0f}%" if summary.accuracy is not None else ""
+        )
 
         sync_color = (
             COLORS["accent"]
@@ -1247,6 +1278,7 @@ class ChessAssistantApp:
         self.live_sync_btn.configure(text=self._t("btn_live_sync"))
         self.analyse_now_btn.configure(text=self._t("btn_analyse_now"))
         self.new_game_btn.configure(text=self._t("btn_new_game"))
+        self.review_btn.configure(text=self._t("btn_game_review"))
 
         self.tabs.tab(self.history_tab, text=self._t("tab_game"))
         self.tabs.tab(self.settings_tab, text=self._t("tab_settings"))
@@ -1265,6 +1297,7 @@ class ChessAssistantApp:
         self.status_label.configure(text=self._t(self._status_key))
         self._update_sync_badge(self._last_sync_matched)
         self._refresh_accuracy_display()
+        self._refresh_review_window()
         if self._last_analysis is None:
             self.pv_label.configure(text=self._t("pv_waiting"))
         elif self._last_analysis.pv_san:
@@ -1402,13 +1435,20 @@ class ChessAssistantApp:
             self.detail_label.configure(text=state.message)
 
     def _refresh_accuracy_display(self) -> None:
-        avg = game_accuracy_percent(self._player_move_accuracies)
-        if avg is None:
+        is_white = self.config.player_color == "white"
+        summary = self.review_tracker.get_side_summary(is_white)
+        side_entries = [
+            e
+            for e in self.review_tracker.get_entries()
+            if e.is_white == is_white and e.evaluated
+        ]
+        if summary.accuracy is None or not side_entries:
             self.accuracy_label.configure(
                 text=self._t("accuracy_empty"), fg=COLORS["text_muted"]
             )
         else:
-            last = self._player_move_accuracies[-1]
+            avg = summary.accuracy
+            last = side_entries[-1].accuracy
             color = (
                 COLORS["accent"]
                 if avg >= 85.0
@@ -1419,27 +1459,56 @@ class ChessAssistantApp:
                 fg=color,
             )
         self._sync_mini_hud()
+        self._refresh_review_window()
 
-    def _record_player_move_accuracy(self, move_acc: float) -> None:
-        self._player_move_accuracies.append(move_acc)
-        self._refresh_accuracy_display()
+    def _record_confirmed_moves_for_review(self, count: int) -> None:
+        if count <= 0:
+            return
+        board_now = self.tracker.get_board_copy()
+        if len(board_now.move_stack) < count:
+            return
+
+        # Reconstruct (fen_before, fen_after, move) for each newly confirmed move in order.
+        temp = board_now.copy(stack=True)
+        popped: list[chess.Move] = []
+        for _ in range(count):
+            popped.append(temp.pop())
+        popped.reverse()
+
+        for mv in popped:
+            fen_before = temp.fen()
+            is_white = temp.turn == chess.WHITE
+            san = temp.san(mv)
+            temp.push(mv)
+            fen_after = temp.fen()
+            ply = len(temp.move_stack)
+            self.review_tracker.record_move(
+                fen_before=fen_before,
+                fen_after=fen_after,
+                move_uci=mv.uci(),
+                move_san=san,
+                is_white=is_white,
+                ply=ply,
+            )
 
     def _handle_analysis_result(self, res: AnalysisResult) -> None:
-        # Handle eval-only result for computing accuracy of the move the player just made.
+        if not res.error:
+            self.review_tracker.record_eval(
+                fen=res.fen,
+                score_cp=res.score_cp,
+                mate=res.mate,
+                score_text=res.score_text,
+                best_uci=res.best_move_uci,
+                best_san=res.best_move_san,
+            )
+            self._refresh_accuracy_display()
+
+        # Handle eval-only result for grading moves without displaying opponent move hints.
         if res.eval_only:
-            if (
-                not res.error
-                and self._pending_acc_eval_fen == res.fen
-                and self._pending_acc_win_before is not None
-            ):
-                is_white = self.config.player_color == "white"
-                win_after = eval_to_win_percent(res.score_cp, res.mate, for_white=is_white)
-                acc = move_accuracy_percent(self._pending_acc_win_before, win_after)
-                self._pending_acc_eval_fen = None
-                self._pending_acc_win_before = None
+            if not res.error and res.fen == self.tracker.get_fen():
                 self.eval_label.configure(text=res.score_text)
                 self.eval_bar.set_eval(res.score_cp, res.mate, self.config.player_color)
-                self._record_player_move_accuracy(acc)
+                self._sync_mini_hud()
             return
 
         if res.fen != self.tracker.get_fen():
@@ -1458,12 +1527,6 @@ class ChessAssistantApp:
             return
 
         self._last_analysis = res
-        if not res.error and self.tracker.is_player_turn():
-            is_white = self.config.player_color == "white"
-            self._pre_move_win_pct = eval_to_win_percent(
-                res.score_cp, res.mate, for_white=is_white
-            )
-            self._pre_move_best_uci = res.best_move_uci
         if res.error:
             self.best_move_san_label.configure(text="--")
             self.best_move_uci_label.configure(text="")
@@ -1529,34 +1592,34 @@ class ChessAssistantApp:
         elif event.kind == "needs_verification":
             self._set_status("status_needs_check", event.message)
         elif event.kind == "move_confirmed":
-            # Evaluate accuracy of the player's move when turn just passed to opponent.
-            player_just_moved = not self.tracker.is_player_turn()
-            if player_just_moved and self._pre_move_win_pct is not None:
-                played_uci = event.move_uci
-                if played_uci and played_uci == self._pre_move_best_uci:
-                    self._record_player_move_accuracy(100.0)
-                elif self._engine_ready and not self.tracker.is_game_over():
-                    self._pending_acc_eval_fen = self.tracker.get_fen()
-                    self._pending_acc_win_before = self._pre_move_win_pct
-                    self.engine_worker.request_analysis(
-                        fen=self._pending_acc_eval_fen,
-                        movetime_ms=min(300, self.config.movetime_ms),
-                        eval_only=True,
-                    )
-                self._pre_move_win_pct = None
-                self._pre_move_best_uci = None
+            num_confirmed = len(event.confirmed_moves) if event.confirmed_moves else 1
+            self._record_confirmed_moves_for_review(num_confirmed)
 
             self._clear_hint_display()
             self._refresh_board_view()
             self._update_history_view()
+            self._refresh_accuracy_display()
             if self.tracker.is_game_over():
+                if self._engine_ready:
+                    self.engine_worker.request_analysis(
+                        fen=self.tracker.get_fen(),
+                        movetime_ms=min(250, self.config.movetime_ms),
+                        eval_only=True,
+                    )
                 self._set_status("status_paused", self._t("msg_game_over"))
                 self._set_capture_running(False)
+                self._open_review_window()
                 return
 
             if self.tracker.is_player_turn():
                 self._request_engine_analysis()
             else:
+                if self._engine_ready:
+                    self.engine_worker.request_analysis(
+                        fen=self.tracker.get_fen(),
+                        movetime_ms=min(300, self.config.movetime_ms),
+                        eval_only=True,
+                    )
                 moves_label = ", ".join(san for _, san in event.confirmed_moves) or (
                     event.move_san or ""
                 )
@@ -2004,12 +2067,13 @@ class ChessAssistantApp:
             self.detail_label.configure(text=self._t("msg_no_undo"))
             return
 
+        self.review_tracker.pop_last()
         self._last_analysis = None
         self.best_move_san_label.configure(text="--")
         self.best_move_uci_label.configure(text="")
         self._refresh_board_view()
         self._update_history_view()
-        self._sync_mini_hud()
+        self._refresh_accuracy_display()
         self.detail_label.configure(text=self._t("msg_undo_done"))
 
         if self._engine_ready and self.tracker.is_player_turn():
@@ -2018,11 +2082,7 @@ class ChessAssistantApp:
     def _new_game(self) -> None:
         self.tracker.reset_game()
         self._last_analysis = None
-        self._player_move_accuracies.clear()
-        self._pre_move_win_pct = None
-        self._pre_move_best_uci = None
-        self._pending_acc_eval_fen = None
-        self._pending_acc_win_before = None
+        self.review_tracker.reset()
         self._refresh_accuracy_display()
         self.best_move_san_label.configure(text="--")
         self.best_move_uci_label.configure(text="")
@@ -2125,7 +2185,259 @@ class ChessAssistantApp:
 
         self.detail_label.configure(text=self._t("msg_settings_saved"))
 
+    def _open_review_window(self) -> None:
+        if self._review_win is not None and self._review_win.winfo_exists():
+            self._refresh_review_window()
+            self._review_win.deiconify()
+            self._review_win.lift()
+            return
+
+        win = tk.Toplevel(self.root)
+        win.title(self._t("review_title"))
+        win.configure(bg=COLORS["bg"])
+        win.geometry("760x620")
+        win.minsize(640, 500)
+        win.bind("<Escape>", lambda _e: win.destroy())
+
+        outer = tk.Frame(win, bg=COLORS["bg"], padx=14, pady=12)
+        outer.pack(fill=tk.BOTH, expand=True)
+        outer.columnconfigure(0, weight=1)
+        outer.rowconfigure(2, weight=1)
+
+        header_lbl = tk.Label(
+            outer,
+            text="",
+            bg=COLORS["bg"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 12, "bold"),
+            anchor="w",
+        )
+        header_lbl.grid(row=0, column=0, sticky="ew", pady=(0, 10))
+
+        cards_row = tk.Frame(outer, bg=COLORS["bg"])
+        cards_row.grid(row=1, column=0, sticky="ew", pady=(0, 10))
+        cards_row.columnconfigure(0, weight=1)
+        cards_row.columnconfigure(1, weight=1)
+
+        cat_colors = {
+            "best": "#4E9A51",
+            "excellent": "#5CB88A",
+            "good": "#6CA6CD",
+            "inaccuracy": "#E5A93C",
+            "mistake": "#E67E22",
+            "blunder": "#D9534F",
+        }
+
+        side_widgets: dict[str, dict[str, tk.Label]] = {}
+        for col_idx, side_key in enumerate(("white", "black")):
+            card = tk.Frame(
+                cards_row,
+                bg=COLORS["panel"],
+                highlightthickness=1,
+                highlightbackground=COLORS["border"],
+                padx=12,
+                pady=10,
+            )
+            pad = (0, 6) if col_idx == 0 else (6, 0)
+            card.grid(row=0, column=col_idx, sticky="nsew", padx=pad)
+            card.columnconfigure(1, weight=1)
+
+            title_lbl = tk.Label(
+                card,
+                text="",
+                bg=COLORS["panel"],
+                fg=COLORS["text"],
+                font=("Segoe UI", 10, "bold"),
+                anchor="w",
+            )
+            title_lbl.grid(row=0, column=0, columnspan=2, sticky="ew")
+
+            acc_lbl = tk.Label(
+                card,
+                text="--",
+                bg=COLORS["panel"],
+                fg=COLORS["amber"],
+                font=("Consolas", 24, "bold"),
+                anchor="w",
+                pady=4,
+            )
+            acc_lbl.grid(row=1, column=0, columnspan=2, sticky="ew")
+
+            meta_lbl = tk.Label(
+                card,
+                text="",
+                bg=COLORS["panel"],
+                fg=COLORS["text_muted"],
+                font=("Consolas", 9),
+                anchor="w",
+                justify=tk.LEFT,
+            )
+            meta_lbl.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+            sw: dict[str, tk.Label] = {
+                "title": title_lbl,
+                "acc": acc_lbl,
+                "meta": meta_lbl,
+            }
+
+            for r_idx, cat in enumerate(MOVE_CATEGORIES, start=3):
+                c_name = tk.Label(
+                    card,
+                    text="",
+                    bg=COLORS["panel"],
+                    fg=cat_colors[cat],
+                    font=("Segoe UI", 9, "bold"),
+                    anchor="w",
+                )
+                c_name.grid(row=r_idx, column=0, sticky="w", pady=1)
+
+                c_val = tk.Label(
+                    card,
+                    text="0",
+                    bg=COLORS["panel"],
+                    fg=COLORS["text"],
+                    font=("Consolas", 9, "bold"),
+                    anchor="e",
+                )
+                c_val.grid(row=r_idx, column=1, sticky="e", pady=1)
+                sw[f"cat_lbl_{cat}"] = c_name
+                sw[f"cat_val_{cat}"] = c_val
+
+            side_widgets[side_key] = sw
+
+        # Move-by-move review table
+        table_wrap = tk.Frame(
+            outer,
+            bg=COLORS["panel_alt"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+        )
+        table_wrap.grid(row=2, column=0, sticky="nsew")
+        table_wrap.columnconfigure(0, weight=1)
+        table_wrap.rowconfigure(0, weight=1)
+
+        cols = ("num", "side", "move", "cat", "acc", "eval", "best")
+        tree = ttk.Treeview(
+            table_wrap,
+            columns=cols,
+            show="headings",
+            style="Review.Treeview",
+        )
+        widths = {"num": 44, "side": 74, "move": 78, "cat": 115, "acc": 68, "eval": 120, "best": 84}
+        for col in cols:
+            tree.column(col, width=widths[col], anchor="center")
+        tree.grid(row=0, column=0, sticky="nsew")
+
+        scroll = ttk.Scrollbar(table_wrap, orient=tk.VERTICAL, command=tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        tree.configure(yscrollcommand=scroll.set)
+
+        self._review_win = win
+        self._review_widgets = {
+            "header": header_lbl,
+            "sides": side_widgets,
+            "tree": tree,
+        }
+        self._refresh_review_window()
+
+    def _refresh_review_window(self) -> None:
+        if self._review_win is None or not self._review_win.winfo_exists():
+            return
+
+        self._review_win.title(self._t("review_title"))
+        board = self.tracker.get_board_copy()
+        if board.is_game_over():
+            outcome = board.outcome()
+            res_str = outcome.result() if outcome else "*"
+            header_text = f"{self._t('msg_game_over')}  ({res_str})"
+        else:
+            header_text = self._t("review_in_progress")
+
+        header_lbl: tk.Label = self._review_widgets["header"]  # type: ignore[assignment]
+        header_lbl.configure(text=header_text)
+
+        side_widgets: dict[str, dict[str, tk.Label]] = self._review_widgets["sides"]  # type: ignore[assignment]
+        for side_key, is_white in (("white", True), ("black", False)):
+            sw = side_widgets[side_key]
+            summary = self.review_tracker.get_side_summary(is_white)
+            is_user = (self.config.player_color == "white") == is_white
+            role_tag = self._t("review_you") if is_user else self._t("review_opponent")
+            color_name = self._t("white") if is_white else self._t("black")
+            sw["title"].configure(text=f"{color_name} ({role_tag})")
+
+            if summary.accuracy is not None:
+                acc_color = (
+                    COLORS["accent"]
+                    if summary.accuracy >= 85.0
+                    else (COLORS["amber"] if summary.accuracy >= 65.0 else COLORS["danger"])
+                )
+                sw["acc"].configure(text=f"{summary.accuracy:.1f}%", fg=acc_color)
+            else:
+                sw["acc"].configure(text="--", fg=COLORS["text_muted"])
+
+            acpl_str = f"{summary.acpl:.0f}" if summary.acpl is not None else "--"
+            elo_str = f"~{summary.estimated_elo}" if summary.estimated_elo is not None else "--"
+            sw["meta"].configure(
+                text=(
+                    f"{self._t('review_acpl')} {acpl_str}   "
+                    f"{self._t('review_elo')} {elo_str}\n"
+                    f"{self._t('review_moves')} {summary.total_moves}"
+                )
+            )
+
+            for cat in MOVE_CATEGORIES:
+                sw[f"cat_lbl_{cat}"].configure(text=self._t(f"cat_{cat}"))
+                sw[f"cat_val_{cat}"].configure(text=str(summary.counts.get(cat, 0)))
+
+        tree: ttk.Treeview = self._review_widgets["tree"]  # type: ignore[assignment]
+        col_keys = {
+            "num": "review_col_num",
+            "side": "review_col_side",
+            "move": "review_col_move",
+            "cat": "review_col_cat",
+            "acc": "review_col_acc",
+            "eval": "review_col_eval",
+            "best": "review_col_best",
+        }
+        for col, key in col_keys.items():
+            tree.heading(col, text=self._t(key))
+
+        tree.delete(*tree.get_children())
+        for entry in self.review_tracker.get_entries():
+            side_lbl = self._t("white") if entry.is_white else self._t("black")
+            if entry.evaluated:
+                cat_lbl = self._t(f"cat_{entry.category}")
+                acc_lbl = f"{entry.accuracy:.0f}%"
+                eval_lbl = f"{entry.eval_before_text} -> {entry.eval_after_text}"
+            else:
+                cat_lbl = "..."
+                acc_lbl = "..."
+                eval_lbl = entry.eval_before_text
+            best_lbl = entry.best_san or "-"
+            tree.insert(
+                "",
+                tk.END,
+                values=(
+                    entry.move_number,
+                    side_lbl,
+                    entry.move_san,
+                    cat_lbl,
+                    acc_lbl,
+                    eval_lbl,
+                    best_lbl,
+                ),
+            )
+        children = tree.get_children()
+        if children:
+            tree.see(children[-1])
+
     def _on_close(self) -> None:
+        if self._review_win is not None and self._review_win.winfo_exists():
+            try:
+                self._review_win.destroy()
+            except tk.TclError:
+                pass
+            self._review_win = None
         if self._mini_win is not None and self._mini_win.winfo_exists():
             self.config.mini_x = self._mini_win.winfo_x()
             self.config.mini_y = self._mini_win.winfo_y()
