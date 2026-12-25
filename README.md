@@ -1,8 +1,12 @@
-# Chess Screen Assistant
+<p align="center">
+  <img src="assets/icon.png" alt="Chess Screen Assistant Icon" width="110" />
+</p>
 
-Local Windows desktop chess assistant that watches an 8x8 board region on your screen, tracks every move with `python-chess`, and calculates the best reply in real time using **Stockfish** (UCI).
+<h1 align="center">Chess Screen Assistant</h1>
 
-Designed for local practice, bot analysis, and single-monitor setups with a compact always-on-top **Mini HUD** mode.
+<p align="center">
+  Local Windows desktop chess assistant with real-time 8x8 screen tracking, Stockfish UCI analysis, visual 64-square piece recognition, and an always-on-top Mini HUD for single-monitor play.
+</p>
 
 ## Key Features
 
@@ -32,7 +36,8 @@ Designed for local practice, bot analysis, and single-monitor setups with a comp
 | `config.py` | `config.json` persistence, validation, Stockfish auto-discovery, frozen `.exe` path support |
 | `i18n.py` | Multi-language translation tables (`ru`, `en`, `pl`) |
 | `screen_capture.py` | Thread-safe `mss` screen capture, 8x8 diff & occupancy matrices, fullscreen 8x8 grid region selector |
-| `board_tracker.py` | `python-chess` state tracker, 1-ply/2-ply matching, 64-square occupancy verification, auto-recovery, PGN parser |
+| `piece_recognizer.py` | Self-calibrating 12-piece visual recognizer (Sobel shape + interior brightness) for 64-square full board rescan |
+| `board_tracker.py` | `python-chess` state tracker, lock-free bitboard 1-ply/2-ply matching, auto-recovery, PGN parser |
 | `engine_worker.py` | Background Stockfish UCI worker thread (no console window flash on Windows) |
 | `ui_app.py` | Dark-theme `tkinter`/`ttk` desktop UI, 8x8 canvas with move arrows, and always-on-top Mini HUD |
 
@@ -41,7 +46,7 @@ Designed for local practice, bot analysis, and single-monitor setups with a comp
 ### 1. Clone and install dependencies
 
 ```powershell
-git clone https://github.com/<your-username>/chess-screen-assistant.git
+git clone https://github.com/ingvartrade/chess-screen-assistant.git
 cd chess-screen-assistant
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1

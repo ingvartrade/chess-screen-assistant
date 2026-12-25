@@ -11,20 +11,31 @@ if (-not (Test-Path $Py)) {
     $Py = "python"
 }
 
-& $Py -m PyInstaller `
-    --noconfirm `
-    --clean `
-    --windowed `
-    --onedir `
-    --name "ChessScreenAssistant" `
-    --hidden-import "chess.engine" `
-    "main.py"
+$IconPath = Join-Path $ProjectDir "assets\icon.ico"
+$PyInstallerArgs = @(
+    "-m", "PyInstaller",
+    "--noconfirm",
+    "--clean",
+    "--windowed",
+    "--onedir",
+    "--name", "ChessScreenAssistant",
+    "--hidden-import", "chess.engine"
+)
+if (Test-Path $IconPath) {
+    $PyInstallerArgs += @("--icon", $IconPath, "--add-data", "$IconPath;assets")
+}
+$PyInstallerArgs += "main.py"
+
+& $Py @PyInstallerArgs
 
 $ExePath = Join-Path $ProjectDir "dist\ChessScreenAssistant\ChessScreenAssistant.exe"
 $DistDir = Join-Path $ProjectDir "dist\ChessScreenAssistant"
 
-if (Test-Path (Join-Path $ProjectDir "config.json")) {
-    Copy-Item (Join-Path $ProjectDir "config.json") (Join-Path $DistDir "config.json") -Force
+foreach ($cfgFile in @("config.json", "piece_templates.npz")) {
+    $srcFile = Join-Path $ProjectDir $cfgFile
+    if (Test-Path $srcFile) {
+        Copy-Item $srcFile (Join-Path $DistDir $cfgFile) -Force
+    }
 }
 
 if ($CreateShortcuts) {
@@ -36,6 +47,7 @@ if ($CreateShortcuts) {
         $sc = $WshShell.CreateShortcut($lnkPath)
         $sc.TargetPath = $ExePath
         $sc.WorkingDirectory = $DistDir
+        $sc.IconLocation = "$ExePath,0"
         $sc.Description = "Local Chess Screen Assistant with Stockfish"
         $sc.Save()
     }

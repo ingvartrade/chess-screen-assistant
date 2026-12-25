@@ -384,6 +384,25 @@ class ChessAssistantApp:
         self.root.configure(bg=COLORS["bg"])
         self.root.geometry("1060x700")
         self.root.minsize(920, 620)
+        self._apply_window_icon()
+
+    def _apply_window_icon(self) -> None:
+        import sys
+        base_dirs = [Path(__file__).resolve().parent]
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            base_dirs.insert(0, Path(meipass))
+        if getattr(sys, "frozen", False):
+            base_dirs.insert(0, Path(sys.executable).resolve().parent)
+
+        for base in base_dirs:
+            ico = base / "assets" / "icon.ico"
+            if ico.is_file():
+                try:
+                    self.root.iconbitmap(str(ico))
+                    return
+                except tk.TclError:
+                    pass
 
     def _setup_styles(self) -> None:
         style = ttk.Style(self.root)
