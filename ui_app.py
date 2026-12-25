@@ -12,7 +12,14 @@ import chess
 
 from board_tracker import BoardTracker, SyncResult, TrackerEvent
 from config import AppConfig, BoardRegion, DEFAULT_CONFIG_PATH, save_config
-from engine_worker import AnalysisResult, EngineState, EngineWorker
+from engine_worker import (
+    AnalysisResult,
+    EngineState,
+    EngineWorker,
+    eval_to_win_percent,
+    game_accuracy_percent,
+    move_accuracy_percent,
+)
 from i18n import LANGUAGES, normalize_lang, tr
 from screen_capture import RegionSelectorOverlay, ScreenCapturer
 
@@ -350,6 +357,13 @@ class ChessAssistantApp:
         self._last_sync_matched = 64
         self._overlay: RegionSelectorOverlay | None = None
 
+        # Accuracy tracking state for the player's own moves.
+        self._player_move_accuracies: list[float] = []
+        self._pre_move_win_pct: float | None = None
+        self._pre_move_best_uci: str | None = None
+        self._pending_acc_eval_fen: str | None = None
+        self._pending_acc_win_before: float | None = None
+
         self._mini_win: tk.Toplevel | None = None
         self._mini_drag_x = 0
         self._mini_drag_y = 0
@@ -644,6 +658,17 @@ class ChessAssistantApp:
         )
         self.pv_label.grid(row=2, column=0, sticky="ew")
 
+        self.accuracy_label = tk.Label(
+            rec_card,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["accent"],
+            font=("Consolas", 9, "bold"),
+            anchor="w",
+            pady=2,
+        )
+        self.accuracy_label.grid(row=3, column=0, sticky="ew")
+
         self.detail_label = tk.Label(
             rec_card,
             text="",
@@ -655,7 +680,7 @@ class ChessAssistantApp:
             wraplength=355,
             pady=2,
         )
-        self.detail_label.grid(row=3, column=0, sticky="ew")
+        self.detail_label.grid(row=4, column=0, sticky="ew")
 
         # Missing Stockfish banner (hidden when ready).
         self.engine_banner = tk.Frame(
@@ -1058,6 +1083,16 @@ class ChessAssistantApp:
         )
         self._mini_eval.pack(side=tk.RIGHT)
 
+        self._mini_acc = tk.Label(
+            mid,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["accent"],
+            font=("Consolas", 9, "bold"),
+            padx=4,
+        )
+        self._mini_acc.pack(side=tk.RIGHT)
+
         # Quick controls bar
         btn_bar = tk.Frame(inner, bg=COLORS["panel"])
         btn_bar.pack(fill=tk.X, pady=(4, 0))
@@ -1143,6 +1178,8 @@ class ChessAssistantApp:
         self._mini_move_san.configure(text=self.best_move_san_label.cget("text"))
         self._mini_move_uci.configure(text=self.best_move_uci_label.cget("text"))
         self._mini_eval.configure(text=self.eval_label.cget("text"))
+        avg_acc = game_accuracy_percent(self._player_move_accuracies)
+        self._mini_acc.configure(text=f"{avg_acc:.0f}%" if avg_acc is not None else "")
 
         sync_color = (
             COLORS["accent"]
@@ -1227,6 +1264,7 @@ class ChessAssistantApp:
 
         self.status_label.configure(text=self._t(self._status_key))
         self._update_sync_badge(self._last_sync_matched)
+        self._refresh_accuracy_display()
         if self._last_analysis is None:
             self.pv_label.configure(text=self._t("pv_waiting"))
         elif self._last_analysis.pv_san:
@@ -1363,7 +1401,47 @@ class ChessAssistantApp:
             self.engine_banner.grid(row=1, column=0, sticky="ew", pady=(0, 10))
             self.detail_label.configure(text=state.message)
 
+    def _refresh_accuracy_display(self) -> None:
+        avg = game_accuracy_percent(self._player_move_accuracies)
+        if avg is None:
+            self.accuracy_label.configure(
+                text=self._t("accuracy_empty"), fg=COLORS["text_muted"]
+            )
+        else:
+            last = self._player_move_accuracies[-1]
+            color = (
+                COLORS["accent"]
+                if avg >= 85.0
+                else (COLORS["amber"] if avg >= 65.0 else COLORS["danger"])
+            )
+            self.accuracy_label.configure(
+                text=self._t("accuracy_label", avg=f"{avg:.1f}", last=f"{last:.0f}"),
+                fg=color,
+            )
+        self._sync_mini_hud()
+
+    def _record_player_move_accuracy(self, move_acc: float) -> None:
+        self._player_move_accuracies.append(move_acc)
+        self._refresh_accuracy_display()
+
     def _handle_analysis_result(self, res: AnalysisResult) -> None:
+        # Handle eval-only result for computing accuracy of the move the player just made.
+        if res.eval_only:
+            if (
+                not res.error
+                and self._pending_acc_eval_fen == res.fen
+                and self._pending_acc_win_before is not None
+            ):
+                is_white = self.config.player_color == "white"
+                win_after = eval_to_win_percent(res.score_cp, res.mate, for_white=is_white)
+                acc = move_accuracy_percent(self._pending_acc_win_before, win_after)
+                self._pending_acc_eval_fen = None
+                self._pending_acc_win_before = None
+                self.eval_label.configure(text=res.score_text)
+                self.eval_bar.set_eval(res.score_cp, res.mate, self.config.player_color)
+                self._record_player_move_accuracy(acc)
+            return
+
         if res.fen != self.tracker.get_fen():
             return
 
@@ -1380,6 +1458,12 @@ class ChessAssistantApp:
             return
 
         self._last_analysis = res
+        if not res.error and self.tracker.is_player_turn():
+            is_white = self.config.player_color == "white"
+            self._pre_move_win_pct = eval_to_win_percent(
+                res.score_cp, res.mate, for_white=is_white
+            )
+            self._pre_move_best_uci = res.best_move_uci
         if res.error:
             self.best_move_san_label.configure(text="--")
             self.best_move_uci_label.configure(text="")
@@ -1445,6 +1529,23 @@ class ChessAssistantApp:
         elif event.kind == "needs_verification":
             self._set_status("status_needs_check", event.message)
         elif event.kind == "move_confirmed":
+            # Evaluate accuracy of the player's move when turn just passed to opponent.
+            player_just_moved = not self.tracker.is_player_turn()
+            if player_just_moved and self._pre_move_win_pct is not None:
+                played_uci = event.move_uci
+                if played_uci and played_uci == self._pre_move_best_uci:
+                    self._record_player_move_accuracy(100.0)
+                elif self._engine_ready and not self.tracker.is_game_over():
+                    self._pending_acc_eval_fen = self.tracker.get_fen()
+                    self._pending_acc_win_before = self._pre_move_win_pct
+                    self.engine_worker.request_analysis(
+                        fen=self._pending_acc_eval_fen,
+                        movetime_ms=min(300, self.config.movetime_ms),
+                        eval_only=True,
+                    )
+                self._pre_move_win_pct = None
+                self._pre_move_best_uci = None
+
             self._clear_hint_display()
             self._refresh_board_view()
             self._update_history_view()
@@ -1917,6 +2018,12 @@ class ChessAssistantApp:
     def _new_game(self) -> None:
         self.tracker.reset_game()
         self._last_analysis = None
+        self._player_move_accuracies.clear()
+        self._pre_move_win_pct = None
+        self._pre_move_best_uci = None
+        self._pending_acc_eval_fen = None
+        self._pending_acc_win_before = None
+        self._refresh_accuracy_display()
         self.best_move_san_label.configure(text="--")
         self.best_move_uci_label.configure(text="")
         self.eval_label.configure(text="0.00")

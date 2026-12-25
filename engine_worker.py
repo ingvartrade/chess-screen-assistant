@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import queue
 import subprocess
 import sys
@@ -28,6 +29,7 @@ class AnalysisResult:
     mate: int | None = None
     pv_san: list[str] = field(default_factory=list)
     depth: int | None = None
+    eval_only: bool = False
     error: str | None = None
 
 
@@ -42,6 +44,7 @@ class EngineState:
 class _AnalysisRequest:
     fen: str
     movetime_ms: int
+    eval_only: bool = False
 
 
 class EngineWorker:
@@ -93,8 +96,12 @@ class EngineWorker:
     def reconfigure(self, stockfish_path: str, threads: int, hash_mb: int) -> None:
         self._cmd_queue.put(("reconfigure", (stockfish_path, threads, hash_mb)))
 
-    def request_analysis(self, fen: str, movetime_ms: int) -> None:
-        self._cmd_queue.put(("analyse", _AnalysisRequest(fen=fen, movetime_ms=movetime_ms)))
+    def request_analysis(
+        self, fen: str, movetime_ms: int, eval_only: bool = False
+    ) -> None:
+        self._cmd_queue.put(
+            ("analyse", _AnalysisRequest(fen=fen, movetime_ms=movetime_ms, eval_only=eval_only))
+        )
 
     def _run_loop(self) -> None:
         try:
@@ -281,6 +288,7 @@ class EngineWorker:
                     mate=mate,
                     pv_san=pv_san,
                     depth=int(depth) if depth is not None else None,
+                    eval_only=req.eval_only,
                 )
             )
         except (chess.engine.EngineTerminatedError, chess.engine.EngineError, OSError) as exc:
@@ -318,3 +326,37 @@ def _format_score(
     pawns = cp / 100.0
     sign = "+" if pawns > 0 else ""
     return f"{sign}{pawns:.2f}", int(cp), None
+
+
+def eval_to_win_percent(
+    score_cp: int | None,
+    mate: int | None,
+    for_white: bool,
+) -> float:
+    """Convert White-perspective Stockfish score to expected Win% (0..100) for the given side."""
+    if mate is not None:
+        white_wins = mate > 0
+        return 100.0 if (white_wins == for_white) else 0.0
+    if score_cp is None:
+        return 50.0
+    side_cp = score_cp if for_white else -score_cp
+    clamped = max(-3000, min(3000, side_cp))
+    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped)) - 1.0)
+
+
+def move_accuracy_percent(win_before: float, win_after: float) -> float:
+    """Compute single-move accuracy (0..100) from Win% drop using the open Lichess curve."""
+    drop = max(0.0, win_before - win_after)
+    if drop <= 0.01:
+        return 100.0
+    raw = 103.1668 * math.exp(-0.04354 * drop) - 3.1669
+    return max(0.0, min(100.0, raw))
+
+
+def game_accuracy_percent(move_accuracies: list[float]) -> float | None:
+    """Aggregate per-move accuracies using blended arithmetic and harmonic mean."""
+    if not move_accuracies:
+        return None
+    arith = sum(move_accuracies) / len(move_accuracies)
+    harm = len(move_accuracies) / sum(1.0 / max(1.0, a) for a in move_accuracies)
+    return max(0.0, min(100.0, 0.5 * (arith + harm)))
