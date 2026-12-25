@@ -675,16 +675,71 @@ class ChessAssistantApp:
         )
         self.pv_label.grid(row=2, column=0, sticky="ew")
 
-        self.accuracy_label = tk.Label(
-            rec_card,
-            text="",
-            bg=COLORS["panel"],
-            fg=COLORS["accent"],
-            font=("Consolas", 9, "bold"),
-            anchor="w",
-            pady=2,
+        # Prominent side-by-side accuracy strip: Left = You, Right = Opponent.
+        acc_strip = tk.Frame(rec_card, bg=COLORS["panel"], pady=6)
+        acc_strip.grid(row=3, column=0, sticky="ew")
+        acc_strip.columnconfigure(0, weight=1)
+        acc_strip.columnconfigure(1, weight=1)
+
+        you_acc_box = tk.Frame(
+            acc_strip,
+            bg=COLORS["panel_alt"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=10,
+            pady=5,
         )
-        self.accuracy_label.grid(row=3, column=0, sticky="ew")
+        you_acc_box.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+
+        self.you_acc_title_lbl = tk.Label(
+            you_acc_box,
+            text="",
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text_muted"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.you_acc_title_lbl.pack(anchor="w")
+
+        self.you_acc_val_lbl = tk.Label(
+            you_acc_box,
+            text="--",
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            font=("Consolas", 16, "bold"),
+            anchor="w",
+        )
+        self.you_acc_val_lbl.pack(anchor="w")
+
+        opp_acc_box = tk.Frame(
+            acc_strip,
+            bg=COLORS["panel_alt"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=10,
+            pady=5,
+        )
+        opp_acc_box.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        self.opp_acc_title_lbl = tk.Label(
+            opp_acc_box,
+            text="",
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text_muted"],
+            font=("Segoe UI", 8, "bold"),
+            anchor="w",
+        )
+        self.opp_acc_title_lbl.pack(anchor="w")
+
+        self.opp_acc_val_lbl = tk.Label(
+            opp_acc_box,
+            text="--",
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
+            font=("Consolas", 16, "bold"),
+            anchor="w",
+        )
+        self.opp_acc_val_lbl.pack(anchor="w")
 
         self.detail_label = tk.Label(
             rec_card,
@@ -981,7 +1036,7 @@ class ChessAssistantApp:
         win.attributes("-topmost", True)
         win.configure(bg=COLORS["border"])
 
-        w, h = 286, 152
+        w, h = 296, 172
         if self.config.mini_x is not None and self.config.mini_y is not None:
             pos_x, pos_y = self.config.mini_x, self.config.mini_y
         else:
@@ -1111,15 +1166,29 @@ class ChessAssistantApp:
         )
         self._mini_eval.pack(side=tk.RIGHT)
 
-        self._mini_acc = tk.Label(
-            mid,
+        # Dedicated accuracy bar in Mini HUD (Left = You, Right = Opponent)
+        acc_hud = tk.Frame(inner, bg=COLORS["panel_alt"], padx=6, pady=2)
+        acc_hud.pack(fill=tk.X, pady=(0, 4))
+
+        self._mini_you_acc = tk.Label(
+            acc_hud,
             text="",
-            bg=COLORS["panel"],
-            fg=COLORS["accent"],
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text"],
             font=("Consolas", 9, "bold"),
-            padx=4,
+            anchor="w",
         )
-        self._mini_acc.pack(side=tk.RIGHT)
+        self._mini_you_acc.pack(side=tk.LEFT)
+
+        self._mini_opp_acc = tk.Label(
+            acc_hud,
+            text="",
+            bg=COLORS["panel_alt"],
+            fg=COLORS["text_muted"],
+            font=("Consolas", 9, "bold"),
+            anchor="e",
+        )
+        self._mini_opp_acc.pack(side=tk.RIGHT)
 
         # Quick controls bar
         btn_bar = tk.Frame(inner, bg=COLORS["panel"])
@@ -1207,9 +1276,17 @@ class ChessAssistantApp:
         self._mini_move_uci.configure(text=self.best_move_uci_label.cget("text"))
         self._mini_eval.configure(text=self.eval_label.cget("text"))
         is_white = self.config.player_color == "white"
-        summary = self.review_tracker.get_side_summary(is_white)
-        self._mini_acc.configure(
-            text=f"{summary.accuracy:.0f}%" if summary.accuracy is not None else ""
+        you_sum = self.review_tracker.get_side_summary(is_white)
+        opp_sum = self.review_tracker.get_side_summary(not is_white)
+        you_txt = f"{you_sum.accuracy:.1f}%" if you_sum.accuracy is not None else "--"
+        opp_txt = f"{opp_sum.accuracy:.1f}%" if opp_sum.accuracy is not None else "--"
+        self._mini_you_acc.configure(
+            text=f"{self._t('accuracy_you_hud')}: {you_txt}",
+            fg=self._accuracy_color(you_sum.accuracy),
+        )
+        self._mini_opp_acc.configure(
+            text=f"{self._t('accuracy_opp_hud')}: {opp_txt}",
+            fg=self._accuracy_color(opp_sum.accuracy),
         )
 
         sync_color = (
@@ -1434,30 +1511,40 @@ class ChessAssistantApp:
             self.engine_banner.grid(row=1, column=0, sticky="ew", pady=(0, 10))
             self.detail_label.configure(text=state.message)
 
+    @staticmethod
+    def _accuracy_color(accuracy: float | None) -> str:
+        if accuracy is None:
+            return COLORS["text_muted"]
+        if accuracy >= 85.0:
+            return COLORS["accent"]
+        if accuracy >= 65.0:
+            return COLORS["amber"]
+        return COLORS["danger"]
+
     def _refresh_accuracy_display(self) -> None:
         is_white = self.config.player_color == "white"
-        summary = self.review_tracker.get_side_summary(is_white)
-        side_entries = [
-            e
-            for e in self.review_tracker.get_entries()
-            if e.is_white == is_white and e.evaluated
-        ]
-        if summary.accuracy is None or not side_entries:
-            self.accuracy_label.configure(
-                text=self._t("accuracy_empty"), fg=COLORS["text_muted"]
-            )
+        you_sum = self.review_tracker.get_side_summary(is_white)
+        opp_sum = self.review_tracker.get_side_summary(not is_white)
+
+        self.you_acc_title_lbl.configure(text=self._t("accuracy_you_short"))
+        self.opp_acc_title_lbl.configure(text=self._t("accuracy_opp_short"))
+
+        if you_sum.accuracy is None:
+            self.you_acc_val_lbl.configure(text="--", fg=COLORS["text_muted"])
         else:
-            avg = summary.accuracy
-            last = side_entries[-1].accuracy
-            color = (
-                COLORS["accent"]
-                if avg >= 85.0
-                else (COLORS["amber"] if avg >= 65.0 else COLORS["danger"])
+            self.you_acc_val_lbl.configure(
+                text=f"{you_sum.accuracy:.1f}%",
+                fg=self._accuracy_color(you_sum.accuracy),
             )
-            self.accuracy_label.configure(
-                text=self._t("accuracy_label", avg=f"{avg:.1f}", last=f"{last:.0f}"),
-                fg=color,
+
+        if opp_sum.accuracy is None:
+            self.opp_acc_val_lbl.configure(text="--", fg=COLORS["text_muted"])
+        else:
+            self.opp_acc_val_lbl.configure(
+                text=f"{opp_sum.accuracy:.1f}%",
+                fg=self._accuracy_color(opp_sum.accuracy),
             )
+
         self._sync_mini_hud()
         self._refresh_review_window()
 

@@ -359,4 +359,4 @@ def game_accuracy_percent(move_accuracies: list[float]) -> float | None:
         return None
     arith = sum(move_accuracies) / len(move_accuracies)
     harm = len(move_accuracies) / sum(1.0 / max(1.0, a) for a in move_accuracies)
-    return max(0.0, min(100.0, 0.5 * (arith + harm)))
+    return max(0.0, min(100.0, 0.65 * arith + 0.35 * harm))
