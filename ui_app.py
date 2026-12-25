@@ -1051,7 +1051,7 @@ class ChessAssistantApp:
         win.configure(bg=COLORS["border"])
 
         w = 316
-        h = 468 if self._mini_board_visible else 184
+        h = 502 if self._mini_board_visible else 214
         if self.config.mini_x is not None and self.config.mini_y is not None:
             pos_x, pos_y = self.config.mini_x, self.config.mini_y
         else:
@@ -1205,13 +1205,12 @@ class ChessAssistantApp:
         )
         self._mini_opp_acc.pack(side=tk.RIGHT)
 
-        # Quick controls bar
+        # Two-row quick controls bar (fits cleanly at all Windows DPI scales)
         btn_bar = tk.Frame(inner, bg=COLORS["panel"])
         btn_bar.pack(fill=tk.X, pady=(4, 0))
         btn_bar.columnconfigure(0, weight=1)
         btn_bar.columnconfigure(1, weight=1)
         btn_bar.columnconfigure(2, weight=1)
-        btn_bar.columnconfigure(3, weight=1)
 
         self._mini_start_btn = self._make_button(
             btn_bar,
@@ -1221,10 +1220,20 @@ class ChessAssistantApp:
             hover_bg=COLORS["amber_hover"] if self._capture_running.is_set() else COLORS["accent_hover"],
             fg="#18150D" if self._capture_running.is_set() else "#FFFFFF",
             font=("Segoe UI", 8, "bold"),
-            padx=3,
+            padx=4,
             pady=3,
         )
-        self._mini_start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2))
+        self._mini_start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2), pady=(0, 3))
+
+        self._mini_region_btn = self._make_button(
+            btn_bar,
+            self._t("btn_mini_region"),
+            self._start_region_selection,
+            font=("Segoe UI", 8, "bold"),
+            padx=4,
+            pady=3,
+        )
+        self._mini_region_btn.grid(row=0, column=1, sticky="ew", padx=2, pady=(0, 3))
 
         self._mini_sync_btn = self._make_button(
             btn_bar,
@@ -1234,10 +1243,10 @@ class ChessAssistantApp:
             hover_bg=COLORS["sync_btn_hover"],
             fg="#FFFFFF",
             font=("Segoe UI", 8, "bold"),
-            padx=3,
+            padx=4,
             pady=3,
         )
-        self._mini_sync_btn.grid(row=0, column=1, sticky="ew", padx=2)
+        self._mini_sync_btn.grid(row=0, column=2, sticky="ew", padx=(2, 0), pady=(0, 3))
 
         self._mini_board_btn = self._make_button(
             btn_bar,
@@ -1247,20 +1256,30 @@ class ChessAssistantApp:
             hover_bg=COLORS["accent_hover"] if self._mini_board_visible else COLORS["btn_hover"],
             fg="#FFFFFF" if self._mini_board_visible else COLORS["text"],
             font=("Segoe UI", 8, "bold"),
-            padx=3,
+            padx=4,
             pady=3,
         )
-        self._mini_board_btn.grid(row=0, column=2, sticky="ew", padx=2)
+        self._mini_board_btn.grid(row=1, column=0, sticky="ew", padx=(0, 2))
+
+        self._mini_new_btn = self._make_button(
+            btn_bar,
+            self._t("btn_mini_new"),
+            self._new_game,
+            font=("Segoe UI", 8, "bold"),
+            padx=4,
+            pady=3,
+        )
+        self._mini_new_btn.grid(row=1, column=1, sticky="ew", padx=2)
 
         self._mini_expand_btn = self._make_button(
             btn_bar,
             self._t("btn_mini_expand"),
             self._exit_mini_mode,
             font=("Segoe UI", 8, "bold"),
-            padx=3,
+            padx=4,
             pady=3,
         )
-        self._mini_expand_btn.grid(row=0, column=3, sticky="ew", padx=(2, 0))
+        self._mini_expand_btn.grid(row=1, column=2, sticky="ew", padx=(2, 0))
 
         # Compact 8x8 board inside Mini HUD (visible by default, toggleable with Board button)
         self._mini_board_frame = tk.Frame(inner, bg=COLORS["panel"], pady=6)
@@ -1270,6 +1289,7 @@ class ChessAssistantApp:
             self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
 
         self._mini_win = win
+        self._mini_win.update_idletasks()
         self._sync_mini_hud()
         self._refresh_board_view()
 
@@ -1283,10 +1303,11 @@ class ChessAssistantApp:
         y = self._mini_win.winfo_y()
         if self._mini_board_visible:
             self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
-            self._mini_win.geometry(f"316x468+{x}+{y}")
+            self._mini_win.geometry(f"316x502+{x}+{y}")
         else:
             self._mini_board_frame.pack_forget()
-            self._mini_win.geometry(f"316x184+{x}+{y}")
+            self._mini_win.geometry(f"316x214+{x}+{y}")
+        self._mini_win.update_idletasks()
         self._sync_mini_hud()
         self._refresh_board_view()
 
@@ -1363,7 +1384,9 @@ class ChessAssistantApp:
         )
         self._mini_start_btn.bind("<Enter>", lambda _e, h=hover: self._mini_start_btn.configure(bg=h))
         self._mini_start_btn.bind("<Leave>", lambda _e, b=bg: self._mini_start_btn.configure(bg=b))
+        self._mini_region_btn.configure(text=self._t("btn_mini_region"))
         self._mini_sync_btn.configure(text=self._t("btn_mini_sync"))
+        self._mini_new_btn.configure(text=self._t("btn_mini_new"))
         self._mini_expand_btn.configure(text=self._t("btn_mini_expand"))
         b_bg = COLORS["accent"] if self._mini_board_visible else COLORS["btn"]
         b_hv = COLORS["accent_hover"] if self._mini_board_visible else COLORS["btn_hover"]
@@ -1957,6 +1980,8 @@ class ChessAssistantApp:
                     parent=self._active_parent(),
                 )
                 return
+            if self.tracker.is_game_over():
+                self._new_game()
             self.tracker.invalidate_reference()
             self._capture_running.set()
             self._refresh_start_button_appearance()
@@ -2016,13 +2041,24 @@ class ChessAssistantApp:
         if was_running:
             self._set_capture_running(False)
 
-        self.root.iconify()
+        in_mini = self._mini_win is not None and self._mini_win.winfo_exists()
+        if in_mini and self._mini_win is not None:
+            self._mini_win.withdraw()
+        else:
+            self.root.iconify()
+
+        def _restore_window() -> None:
+            if in_mini and self._mini_win is not None and self._mini_win.winfo_exists():
+                self._mini_win.deiconify()
+                self._mini_win.lift()
+            else:
+                self.root.deiconify()
+                self.root.lift()
 
         def _open_overlay() -> None:
             def _on_selected(region: BoardRegion) -> None:
                 self._overlay = None
-                self.root.deiconify()
-                self.root.lift()
+                _restore_window()
                 self.config.board_region = region
                 save_config(self.config, DEFAULT_CONFIG_PATH)
                 short = region.format_short(self._t("region_none"))
@@ -2036,8 +2072,7 @@ class ChessAssistantApp:
 
             def _on_cancel() -> None:
                 self._overlay = None
-                self.root.deiconify()
-                self.root.lift()
+                _restore_window()
 
             self._overlay = RegionSelectorOverlay(
                 self.root,

@@ -395,6 +395,29 @@ class BoardTracker:
                 and board_snap.board_fen() == chess.STARTING_BOARD_FEN
             ):
                 self._recognizer.calibrate_from_board(frame_bgr, board_snap, player_color)
+            elif mismatch_now > 0 and not board_snap.is_game_over():
+                # Auto-catchup if 1-2 moves were already played before Start (e.g. opponent's 1st move).
+                catchup_seq = self._find_exact_occupancy_sequence_unlocked(
+                    board_snap.copy(stack=False), cam_bb, max_depth=2
+                )
+                if catchup_seq is not None:
+                    with self._lock:
+                        if self._board.fen() == board_snap.fen():
+                            applied = self._push_sequence_unlocked(catchup_seq, frame_bgr)
+                            self._last_sync_matched = 64
+                            last_uci, last_san = applied[-1]
+                            moves_str = ", ".join(f"{san} ({uci})" for uci, san in applied)
+                            logger.info("Auto-catchup on start: %s | sync=64/64", moves_str)
+                            return TrackerEvent(
+                                kind="move_confirmed",
+                                move_uci=last_uci,
+                                move_san=last_san,
+                                confirmed_moves=applied,
+                                confirm_count=confirm_req,
+                                confirm_required=confirm_req,
+                                sync_matched=64,
+                                message=f"Автодогон при старте: {moves_str}",
+                            )
             with self._lock:
                 self._reference_frame = frame_bgr.copy()
                 self._last_frame = frame_bgr.copy()
