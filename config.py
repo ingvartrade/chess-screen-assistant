@@ -59,6 +59,7 @@ class AppConfig:
     language: str = "ru"
     mini_x: int | None = None
     mini_y: int | None = None
+    mini_board_visible: bool = True
 
     def normalized(self) -> AppConfig:
         color = self.player_color.lower().strip()
@@ -83,6 +84,7 @@ class AppConfig:
             language=normalize_lang(self.language),
             mini_x=int(self.mini_x) if self.mini_x is not None else None,
             mini_y=int(self.mini_y) if self.mini_y is not None else None,
+            mini_board_visible=bool(self.mini_board_visible),
         )
 
 
@@ -168,6 +170,7 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
             language=str(raw.get("language", defaults.language)),
             mini_x=int(mini_x_raw) if mini_x_raw is not None else None,
             mini_y=int(mini_y_raw) if mini_y_raw is not None else None,
+            mini_board_visible=bool(raw.get("mini_board_visible", defaults.mini_board_visible)),
         ).normalized()
     except (TypeError, ValueError):
         cfg = defaults

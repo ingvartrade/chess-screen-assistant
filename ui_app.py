@@ -361,7 +361,7 @@ class ChessAssistantApp:
         self._review_widgets: dict[str, object] = {}
 
         self._mini_win: tk.Toplevel | None = None
-        self._mini_board_visible = False
+        self._mini_board_visible = bool(config.mini_board_visible)
         self._mini_board_canvas: ChessBoardCanvas | None = None
         self._mini_drag_x = 0
         self._mini_drag_y = 0
@@ -1050,8 +1050,8 @@ class ChessAssistantApp:
         win.attributes("-topmost", True)
         win.configure(bg=COLORS["border"])
 
-        w = 296
-        h = 446 if self._mini_board_visible else 174
+        w = 316
+        h = 468 if self._mini_board_visible else 184
         if self.config.mini_x is not None and self.config.mini_y is not None:
             pos_x, pos_y = self.config.mini_x, self.config.mini_y
         else:
@@ -1228,7 +1228,7 @@ class ChessAssistantApp:
 
         self._mini_sync_btn = self._make_button(
             btn_bar,
-            self._t("btn_live_sync"),
+            self._t("btn_mini_sync"),
             self._sync_with_screen_now,
             bg=COLORS["sync_btn"],
             hover_bg=COLORS["sync_btn_hover"],
@@ -1254,7 +1254,7 @@ class ChessAssistantApp:
 
         self._mini_expand_btn = self._make_button(
             btn_bar,
-            self._t("btn_expand"),
+            self._t("btn_mini_expand"),
             self._exit_mini_mode,
             font=("Segoe UI", 8, "bold"),
             padx=3,
@@ -1262,9 +1262,9 @@ class ChessAssistantApp:
         )
         self._mini_expand_btn.grid(row=0, column=3, sticky="ew", padx=(2, 0))
 
-        # Optional compact 8x8 board inside Mini HUD
+        # Compact 8x8 board inside Mini HUD (visible by default, toggleable with Board button)
         self._mini_board_frame = tk.Frame(inner, bg=COLORS["panel"], pady=6)
-        self._mini_board_canvas = ChessBoardCanvas(self._mini_board_frame, size=262)
+        self._mini_board_canvas = ChessBoardCanvas(self._mini_board_frame, size=274)
         self._mini_board_canvas.pack()
         if self._mini_board_visible:
             self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
@@ -1277,14 +1277,16 @@ class ChessAssistantApp:
         if self._mini_win is None or not self._mini_win.winfo_exists():
             return
         self._mini_board_visible = not self._mini_board_visible
+        self.config.mini_board_visible = self._mini_board_visible
+        save_config(self.config, DEFAULT_CONFIG_PATH)
         x = self._mini_win.winfo_x()
         y = self._mini_win.winfo_y()
         if self._mini_board_visible:
             self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
-            self._mini_win.geometry(f"296x446+{x}+{y}")
+            self._mini_win.geometry(f"316x468+{x}+{y}")
         else:
             self._mini_board_frame.pack_forget()
-            self._mini_win.geometry(f"296x174+{x}+{y}")
+            self._mini_win.geometry(f"316x184+{x}+{y}")
         self._sync_mini_hud()
         self._refresh_board_view()
 
@@ -1361,8 +1363,8 @@ class ChessAssistantApp:
         )
         self._mini_start_btn.bind("<Enter>", lambda _e, h=hover: self._mini_start_btn.configure(bg=h))
         self._mini_start_btn.bind("<Leave>", lambda _e, b=bg: self._mini_start_btn.configure(bg=b))
-        self._mini_sync_btn.configure(text=self._t("btn_live_sync"))
-        self._mini_expand_btn.configure(text=self._t("btn_expand"))
+        self._mini_sync_btn.configure(text=self._t("btn_mini_sync"))
+        self._mini_expand_btn.configure(text=self._t("btn_mini_expand"))
         b_bg = COLORS["accent"] if self._mini_board_visible else COLORS["btn"]
         b_hv = COLORS["accent_hover"] if self._mini_board_visible else COLORS["btn_hover"]
         b_fg = "#FFFFFF" if self._mini_board_visible else COLORS["text"]
@@ -2308,6 +2310,7 @@ class ChessAssistantApp:
                 language=self.lang,
                 mini_x=self.config.mini_x,
                 mini_y=self.config.mini_y,
+                mini_board_visible=self._mini_board_visible,
             ).normalized()
         except ValueError:
             messagebox.showerror(
