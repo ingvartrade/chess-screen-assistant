@@ -345,6 +345,7 @@ class ChessAssistantApp:
 
         self._engine_ready = False
         self._last_analysis: AnalysisResult | None = None
+        self._manual_analysis_requested = False
         self._status_key = "status_paused"
         self._last_sync_matched = 64
         self._overlay: RegionSelectorOverlay | None = None
@@ -1347,6 +1348,18 @@ class ChessAssistantApp:
         if res.fen != self.tracker.get_fen():
             return
 
+        manual_req = self._manual_analysis_requested
+        self._manual_analysis_requested = False
+
+        # Never display opponent moves as player recommendations unless explicitly requested.
+        if not self.tracker.is_player_turn() and not manual_req:
+            self._clear_hint_display()
+            if self._capture_running.is_set():
+                self._set_status("status_waiting_opponent", self._t("msg_wait_opponent"))
+            self._refresh_board_view()
+            self._sync_mini_hud()
+            return
+
         self._last_analysis = res
         if res.error:
             self.best_move_san_label.configure(text="--")
@@ -1413,7 +1426,7 @@ class ChessAssistantApp:
         elif event.kind == "needs_verification":
             self._set_status("status_needs_check", event.message)
         elif event.kind == "move_confirmed":
-            self._last_analysis = None
+            self._clear_hint_display()
             self._refresh_board_view()
             self._update_history_view()
             if self.tracker.is_game_over():
@@ -1431,6 +1444,7 @@ class ChessAssistantApp:
                     "status_waiting_opponent",
                     self._t("msg_confirmed_wait", moves=moves_label),
                 )
+                self._sync_mini_hud()
 
     def _sync_with_screen_now(self) -> None:
         region = self.config.board_region
@@ -1464,14 +1478,16 @@ class ChessAssistantApp:
 
         if res.ok:
             if res.recovered:
-                self._last_analysis = None
+                self._clear_hint_display()
                 self._refresh_board_view()
             self.detail_label.configure(text=res.message)
             if self._engine_ready and not self.tracker.is_game_over():
-                if self.tracker.is_player_turn() or res.recovered:
+                if self.tracker.is_player_turn():
                     self._request_engine_analysis()
                 else:
+                    self._clear_hint_display()
                     self._set_status("status_waiting_opponent", res.message)
+            self._sync_mini_hud()
             return
 
         self._set_status("status_needs_check", res.message)
@@ -1517,10 +1533,16 @@ class ChessAssistantApp:
         )
         self._sync_mini_hud()
 
-    def _request_engine_analysis(self) -> None:
+    def _clear_hint_display(self) -> None:
+        self._last_analysis = None
+        self.best_move_san_label.configure(text="--")
+        self.best_move_uci_label.configure(text="")
+
+    def _request_engine_analysis(self, manual: bool = False) -> None:
         if not self._engine_ready:
             self._set_status("status_needs_check", self._t("msg_engine_not_ready"))
             return
+        self._manual_analysis_requested = manual
         self._set_status("status_analysing", self._t("msg_calculating"))
         self.engine_worker.request_analysis(
             fen=self.tracker.get_fen(),
@@ -1833,7 +1855,11 @@ class ChessAssistantApp:
             dlg.destroy()
 
             if self._engine_ready and not self.tracker.is_game_over():
-                self._request_engine_analysis()
+                if self.tracker.is_player_turn():
+                    self._request_engine_analysis()
+                else:
+                    self._clear_hint_display()
+                    self._set_status("status_waiting_opponent", msg)
 
         btn_row = tk.Frame(dlg, bg=COLORS["panel"])
         btn_row.pack(anchor="e")
@@ -1894,7 +1920,7 @@ class ChessAssistantApp:
         self.detail_label.configure(text=self._t("msg_ref_reset"))
 
     def _trigger_analysis_now(self) -> None:
-        self._request_engine_analysis()
+        self._request_engine_analysis(manual=True)
 
     def _browse_stockfish(self) -> None:
         initial_dir = (

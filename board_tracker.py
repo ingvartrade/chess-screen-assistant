@@ -229,10 +229,12 @@ class BoardTracker:
 
     def sync_with_live_frame(self, frame_bgr: np.ndarray) -> SyncResult:
         """Compare live screen occupancy with chess.Board and auto-recover 1-2 missed/wrong moves."""
+        occ_energy = compute_square_occupancy_matrix(frame_bgr)
+        occupied_mask = detect_occupied_squares(occ_energy)
+
         with self._lock:
-            occ_energy = compute_square_occupancy_matrix(frame_bgr)
-            occupied_mask = detect_occupied_squares(occ_energy)
-            mismatch_now = self._occupancy_mismatch_count_unlocked(self._board, occupied_mask)
+            cam_bb = self._mask_to_bitboard_unlocked(occupied_mask)
+            mismatch_now = (self._board.occupied ^ cam_bb).bit_count()
             self._last_sync_matched = 64 - mismatch_now
 
             if mismatch_now == 0:
@@ -248,7 +250,7 @@ class BoardTracker:
 
             # 1. Try 1-ply or 2-ply forward recovery from current board.
             seq = self._find_exact_occupancy_sequence_unlocked(
-                self._board, occupied_mask, max_depth=2
+                self._board, cam_bb, max_depth=2
             )
             if seq is not None:
                 applied = self._push_sequence_unlocked(seq, frame_bgr)
@@ -266,7 +268,7 @@ class BoardTracker:
             if self._board.move_stack:
                 trial = self._board.copy(stack=True)
                 trial.pop()
-                if self._occupancy_mismatch_count_unlocked(trial, occupied_mask) == 0:
+                if (trial.occupied ^ cam_bb).bit_count() == 0:
                     self._board.pop()
                     if self._san_history:
                         self._san_history.pop()
@@ -282,7 +284,7 @@ class BoardTracker:
                     )
 
                 alt_seq = self._find_exact_occupancy_sequence_unlocked(
-                    trial, occupied_mask, max_depth=2
+                    trial, cam_bb, max_depth=2
                 )
                 if alt_seq is not None:
                     self._board.pop()
@@ -310,71 +312,100 @@ class BoardTracker:
             )
 
     def process_frame(self, frame_bgr: np.ndarray) -> TrackerEvent:
-        """Analyze a newly captured board frame using diff + 64-square occupancy verification."""
-        with self._lock:
-            occ_energy = compute_square_occupancy_matrix(frame_bgr)
-            occupied_mask = detect_occupied_squares(occ_energy)
-            mismatch_now = self._occupancy_mismatch_count_unlocked(self._board, occupied_mask)
-            self._last_sync_matched = 64 - mismatch_now
+        """Analyze a newly captured board frame without holding the lock during CV work."""
+        # Run OpenCV computations outside the lock so the UI thread never blocks.
+        occ_energy = compute_square_occupancy_matrix(frame_bgr)
+        occupied_mask = detect_occupied_squares(occ_energy)
 
-            if self._reference_frame is None:
+        with self._lock:
+            ref_frame = None if self._reference_frame is None else self._reference_frame
+            last_frame = None if self._last_frame is None else self._last_frame
+            board_snap = self._board.copy(stack=True)
+            player_color = self._player_color
+            threshold = self._frame_diff_threshold
+            confirm_req = self._confirm_frames
+
+        cam_bb = self._mask_to_bitboard(occupied_mask, player_color)
+        mismatch_now = (board_snap.occupied ^ cam_bb).bit_count()
+        sync_matched = 64 - mismatch_now
+
+        if ref_frame is None:
+            with self._lock:
                 self._reference_frame = frame_bgr.copy()
                 self._last_frame = frame_bgr.copy()
+                self._last_sync_matched = sync_matched
                 self._reset_pending_unlocked()
-                return TrackerEvent(
-                    kind="synced",
-                    sync_matched=self._last_sync_matched,
-                    message=f"Эталонный кадр синхронизирован ({self._last_sync_matched}/64 клеток).",
-                )
+            return TrackerEvent(
+                kind="synced",
+                sync_matched=sync_matched,
+                message=f"Эталонный кадр синхронизирован ({sync_matched}/64 клеток).",
+            )
 
-            # Wait for piece drag/slide animations to finish before evaluating.
-            stability_limit = max(2.2, self._frame_diff_threshold * 0.25)
-            if self._last_frame is not None:
-                inter_diff = compute_frame_diff(self._last_frame, frame_bgr)
-                self._last_frame = frame_bgr.copy()
-                if inter_diff > stability_limit:
+        # Require every square to be still between consecutive frames (catches mid-drag / piece slides).
+        if last_frame is not None:
+            inter_sq_diff = compute_square_diff_matrix(last_frame, frame_bgr)
+            max_inter_sq = float(np.max(inter_sq_diff))
+            if max_inter_sq > max(6.0, threshold * 0.50):
+                with self._lock:
+                    self._last_frame = frame_bgr.copy()
+                    self._last_sync_matched = sync_matched
                     self._pending_seq = None
                     self._pending_count = 0
-                    return TrackerEvent(
-                        kind="animating",
-                        sync_matched=self._last_sync_matched,
-                        message="Идёт движение на доске...",
-                    )
-            else:
-                self._last_frame = frame_bgr.copy()
-
-            if self._board.is_game_over():
                 return TrackerEvent(
-                    kind="no_change",
-                    sync_matched=self._last_sync_matched,
-                    message="Партия завершена.",
+                    kind="animating",
+                    sync_matched=sync_matched,
+                    message="Идёт движение на доске...",
                 )
 
-            diff_matrix = compute_square_diff_matrix(self._reference_frame, frame_bgr)
-            max_square_diff = float(np.max(diff_matrix))
+        if board_snap.is_game_over():
+            with self._lock:
+                self._last_frame = frame_bgr.copy()
+                self._last_sync_matched = sync_matched
+            return TrackerEvent(
+                kind="no_change",
+                sync_matched=sync_matched,
+                message="Партия завершена.",
+            )
 
-            if max_square_diff < self._frame_diff_threshold and mismatch_now == 0:
+        diff_matrix = compute_square_diff_matrix(ref_frame, frame_bgr)
+        max_square_diff = float(np.max(diff_matrix))
+
+        if max_square_diff < threshold and mismatch_now == 0:
+            with self._lock:
+                self._last_frame = frame_bgr.copy()
+                self._last_sync_matched = sync_matched
                 self._pending_seq = None
                 self._pending_count = 0
                 self._ambiguous_count = 0
-                return TrackerEvent(kind="no_change", sync_matched=self._last_sync_matched)
+            return TrackerEvent(kind="no_change", sync_matched=sync_matched)
 
-            best_seq, confidence = self._match_moves_unlocked(diff_matrix, occupied_mask)
+        best_seq, confidence = self._match_moves_stateless(
+            board_snap, diff_matrix, cam_bb, player_color, threshold
+        )
+
+        with self._lock:
+            self._last_frame = frame_bgr.copy()
+            self._last_sync_matched = sync_matched
+
+            # Discard result if board was modified manually while CV was running.
+            if self._board.fen() != board_snap.fen():
+                return TrackerEvent(kind="no_change", sync_matched=sync_matched)
+
             if not best_seq:
                 self._pending_seq = None
                 self._pending_count = 0
-                if mismatch_now > 0 or max_square_diff >= self._frame_diff_threshold:
+                if mismatch_now > 0 or max_square_diff >= threshold:
                     self._ambiguous_count += 1
-                    if self._ambiguous_count >= self._confirm_frames + 2:
+                    if self._ambiguous_count >= confirm_req + 2:
                         return TrackerEvent(
                             kind="needs_verification",
-                            sync_matched=self._last_sync_matched,
+                            sync_matched=sync_matched,
                             message=(
-                                f"Рассинхронизация ({self._last_sync_matched}/64 клеток). "
+                                f"Рассинхронизация ({sync_matched}/64 клеток). "
                                 "Нажмите «Синхр. с экраном» или вставьте список ходов (PGN)."
                             ),
                         )
-                return TrackerEvent(kind="no_change", sync_matched=self._last_sync_matched)
+                return TrackerEvent(kind="no_change", sync_matched=sync_matched)
 
             self._ambiguous_count = 0
             if self._pending_seq == best_seq:
@@ -384,21 +415,21 @@ class BoardTracker:
                 self._pending_count = 1
 
             seq_label = " ".join(m.uci() for m in best_seq)
-            if self._pending_count < self._confirm_frames:
+            if self._pending_count < confirm_req:
                 return TrackerEvent(
                     kind="pending_confirm",
                     move_uci=best_seq[-1].uci(),
                     confirm_count=self._pending_count,
-                    confirm_required=self._confirm_frames,
-                    sync_matched=self._last_sync_matched,
+                    confirm_required=confirm_req,
+                    sync_matched=sync_matched,
                     message=(
                         f"Подтверждение хода {seq_label} "
-                        f"({self._pending_count}/{self._confirm_frames})..."
+                        f"({self._pending_count}/{confirm_req})..."
                     ),
                 )
 
             applied = self._push_sequence_unlocked(best_seq, frame_bgr)
-            new_mismatch = self._occupancy_mismatch_count_unlocked(self._board, occupied_mask)
+            new_mismatch = (self._board.occupied ^ cam_bb).bit_count()
             self._last_sync_matched = 64 - new_mismatch
             last_uci, last_san = applied[-1]
             moves_str = ", ".join(f"{san} ({uci})" for uci, san in applied)
@@ -413,8 +444,8 @@ class BoardTracker:
                 move_uci=last_uci,
                 move_san=last_san,
                 confirmed_moves=applied,
-                confirm_count=self._confirm_frames,
-                confirm_required=self._confirm_frames,
+                confirm_count=confirm_req,
+                confirm_required=confirm_req,
                 sync_matched=self._last_sync_matched,
                 message=f"Зафиксирован ход: {moves_str}",
             )
@@ -452,23 +483,28 @@ class BoardTracker:
         except ValueError as exc:
             raise ValueError(f"Некорректный или нелегальный ход: '{token}'.") from exc
 
-    def _square_to_grid_rc(self, square: chess.Square) -> tuple[int, int]:
+    @staticmethod
+    def _square_to_grid_rc_for_color(square: chess.Square, player_color: str) -> tuple[int, int]:
         file_idx = chess.square_file(square)
         rank_idx = chess.square_rank(square)
-        if self._player_color == "white":
+        if player_color == "white":
             return 7 - rank_idx, file_idx
         return rank_idx, 7 - file_idx
 
-    def _occupancy_mismatch_count_unlocked(
-        self, board: chess.Board, occupied_mask: np.ndarray
-    ) -> int:
-        mismatches = 0
+    def _square_to_grid_rc(self, square: chess.Square) -> tuple[int, int]:
+        return self._square_to_grid_rc_for_color(square, self._player_color)
+
+    @classmethod
+    def _mask_to_bitboard(cls, occupied_mask: np.ndarray, player_color: str) -> int:
+        bb = 0
         for sq in range(64):
-            r, c = self._square_to_grid_rc(sq)
-            expected_occ = board.piece_at(sq) is not None
-            if bool(occupied_mask[r, c]) != expected_occ:
-                mismatches += 1
-        return mismatches
+            r, c = cls._square_to_grid_rc_for_color(sq, player_color)
+            if bool(occupied_mask[r, c]):
+                bb |= 1 << sq
+        return bb
+
+    def _mask_to_bitboard_unlocked(self, occupied_mask: np.ndarray) -> int:
+        return self._mask_to_bitboard(occupied_mask, self._player_color)
 
     def _expected_changed_squares(
         self, board: chess.Board, move: chess.Move
@@ -490,11 +526,12 @@ class BoardTracker:
             squares.add(ep_captured)
         return squares
 
-    def _allowed_clearing_squares_unlocked(self) -> set[chess.Square]:
+    @staticmethod
+    def _allowed_clearing_squares(board: chess.Board) -> set[chess.Square]:
         """Squares whose UI highlight (last move / check) is expected to disappear on the next move."""
         allowed: set[chess.Square] = set()
-        if self._board.move_stack:
-            prev = self._board.peek()
+        if board.move_stack:
+            prev = board.peek()
             allowed.add(prev.from_square)
             allowed.add(prev.to_square)
             from_file = chess.square_file(prev.from_square)
@@ -505,55 +542,60 @@ class BoardTracker:
                     allowed.update({chess.square(7, rank), chess.square(5, rank)})
                 else:
                     allowed.update({chess.square(0, rank), chess.square(3, rank)})
-        if self._board.is_check():
-            king_sq = self._board.king(self._board.turn)
+        if board.is_check():
+            king_sq = board.king(board.turn)
             if king_sq is not None:
                 allowed.add(king_sq)
         return allowed
 
-    def _match_moves_unlocked(
+    def _match_moves_stateless(
         self,
+        board: chess.Board,
         diff_matrix: np.ndarray,
-        occupied_mask: np.ndarray,
+        cam_bb: int,
+        player_color: str,
+        threshold: float,
     ) -> tuple[tuple[chess.Move, ...] | None, float]:
         sq_diffs = np.zeros(64, dtype=np.float32)
         for sq in range(64):
-            r, c = self._square_to_grid_rc(sq)
+            r, c = self._square_to_grid_rc_for_color(sq, player_color)
             sq_diffs[sq] = diff_matrix[r, c]
 
-        allowed_clearing = self._allowed_clearing_squares_unlocked()
-        active_threshold = self._frame_diff_threshold * 0.65
+        allowed_clearing = self._allowed_clearing_squares(board)
+        active_threshold = threshold * 0.65
         active_squares = {sq for sq in range(64) if sq_diffs[sq] >= active_threshold}
 
         if len(active_squares) > 16:
             return None, 0.0
 
-        # 1. Try 1-ply legal moves with occupancy verification.
-        best_1ply, score_1ply, mismatch_1ply = self._search_one_ply_unlocked(
-            sq_diffs, active_squares, allowed_clearing, occupied_mask
+        # 1. Try 1-ply legal moves with bitboard occupancy verification.
+        best_1ply, score_1ply, mismatch_1ply = self._search_one_ply(
+            board, sq_diffs, active_squares, allowed_clearing, cam_bb, threshold
         )
         if best_1ply is not None and mismatch_1ply <= 1:
             return (best_1ply,), score_1ply
 
         # 2. Fallback: 2-ply search for fast bot replies (2 half-moves between captures).
-        best_2ply, score_2ply, mismatch_2ply = self._search_two_ply_unlocked(
-            sq_diffs, active_squares, allowed_clearing, occupied_mask
+        best_2ply, score_2ply, mismatch_2ply = self._search_two_ply(
+            board, sq_diffs, active_squares, allowed_clearing, cam_bb, threshold
         )
         if best_2ply is not None and mismatch_2ply <= 1:
             return best_2ply, score_2ply
 
-        # 3. If 1-ply had a strong visual diff match even with slight occupancy noise, allow <=2 mismatches.
-        if best_1ply is not None and mismatch_1ply <= 2 and score_1ply >= self._frame_diff_threshold:
+        # 3. Allow <=2 mismatches only when 1-ply diff is very strong.
+        if best_1ply is not None and mismatch_1ply <= 2 and score_1ply >= threshold:
             return (best_1ply,), score_1ply
 
         return None, 0.0
 
-    def _search_one_ply_unlocked(
+    def _search_one_ply(
         self,
+        board: chess.Board,
         sq_diffs: np.ndarray,
         active_squares: set[int],
         allowed_clearing: set[int],
-        occupied_mask: np.ndarray,
+        cam_bb: int,
+        threshold: float,
     ) -> tuple[chess.Move | None, float, int]:
         best_move: chess.Move | None = None
         best_score = -1e9
@@ -561,7 +603,7 @@ class BoardTracker:
         best_mismatch = 64
 
         seen: set[tuple[int, int, int | None]] = set()
-        for move in self._board.legal_moves:
+        for move in board.legal_moves:
             if move.promotion is not None and move.promotion != chess.QUEEN:
                 continue
             key = (move.from_square, move.to_square, move.promotion)
@@ -569,26 +611,22 @@ class BoardTracker:
                 continue
             seen.add(key)
 
-            expected = self._expected_changed_squares(self._board, move)
+            expected = self._expected_changed_squares(board, move)
             exp_vals = [float(sq_diffs[sq]) for sq in expected]
             min_exp = min(exp_vals)
             mean_exp = float(np.mean(exp_vals))
 
-            if min_exp < self._frame_diff_threshold * 0.40:
+            if min_exp < threshold * 0.40:
                 continue
 
-            # Verify resulting 64-square occupancy directly against live screen.
-            self._board.push(move)
-            mismatch = self._occupancy_mismatch_count_unlocked(self._board, occupied_mask)
-            self._board.pop()
+            board.push(move)
+            mismatch = (board.occupied ^ cam_bb).bit_count()
+            board.pop()
 
-            # Check immediate move endpoints: from must now be empty, to must be occupied.
-            rf, cf = self._square_to_grid_rc(move.from_square)
-            rt, ct = self._square_to_grid_rc(move.to_square)
             endpoint_penalty = 0.0
-            if bool(occupied_mask[rf, cf]):
+            if (cam_bb >> move.from_square) & 1:
                 endpoint_penalty += 40.0
-            if not bool(occupied_mask[rt, ct]):
+            if not ((cam_bb >> move.to_square) & 1):
                 endpoint_penalty += 40.0
 
             ignored = expected | allowed_clearing
@@ -619,19 +657,21 @@ class BoardTracker:
 
         if best_move is None:
             return None, 0.0, 64
-        if best_score < self._frame_diff_threshold * 0.40:
+        if best_score < threshold * 0.40:
             return None, 0.0, 64
         if second_score > -1e8 and (best_score - second_score) < 1.0:
             return None, 0.0, 64
 
         return best_move, best_score, best_mismatch
 
-    def _search_two_ply_unlocked(
+    def _search_two_ply(
         self,
+        board: chess.Board,
         sq_diffs: np.ndarray,
         active_squares: set[int],
         allowed_clearing: set[int],
-        occupied_mask: np.ndarray,
+        cam_bb: int,
+        threshold: float,
     ) -> tuple[tuple[chess.Move, chess.Move] | None, float, int]:
         """Detect two consecutive half-moves (e.g. player move + instant bot reply)."""
         if len(active_squares) < 2:
@@ -642,33 +682,32 @@ class BoardTracker:
         second_score = -1e9
         best_mismatch = 64
 
-        # Prune m1 to moves touching changed squares (keeps search under ~2ms).
         candidate_m1: list[chess.Move] = []
-        for m1 in self._board.legal_moves:
+        for m1 in board.legal_moves:
             if m1.promotion is not None and m1.promotion != chess.QUEEN:
                 continue
             if (
-                sq_diffs[m1.from_square] >= self._frame_diff_threshold * 0.45
-                or sq_diffs[m1.to_square] >= self._frame_diff_threshold * 0.45
+                sq_diffs[m1.from_square] >= threshold * 0.45
+                or sq_diffs[m1.to_square] >= threshold * 0.45
             ):
                 candidate_m1.append(m1)
 
         for m1 in candidate_m1:
-            exp1 = self._expected_changed_squares(self._board, m1)
-            self._board.push(m1)
-            for m2 in self._board.legal_moves:
+            exp1 = self._expected_changed_squares(board, m1)
+            board.push(m1)
+            for m2 in board.legal_moves:
                 if m2.promotion is not None and m2.promotion != chess.QUEEN:
                     continue
                 if (
-                    sq_diffs[m2.from_square] < self._frame_diff_threshold * 0.40
-                    and sq_diffs[m2.to_square] < self._frame_diff_threshold * 0.40
+                    sq_diffs[m2.from_square] < threshold * 0.40
+                    and sq_diffs[m2.to_square] < threshold * 0.40
                 ):
                     continue
 
-                exp2 = self._expected_changed_squares(self._board, m2)
-                self._board.push(m2)
-                mismatch = self._occupancy_mismatch_count_unlocked(self._board, occupied_mask)
-                self._board.pop()
+                exp2 = self._expected_changed_squares(board, m2)
+                board.push(m2)
+                mismatch = (board.occupied ^ cam_bb).bit_count()
+                board.pop()
 
                 if mismatch > 1:
                     continue
@@ -687,9 +726,9 @@ class BoardTracker:
                     best_mismatch = mismatch
                 elif score > second_score:
                     second_score = score
-            self._board.pop()
+            board.pop()
 
-        if best_pair is None or best_score < self._frame_diff_threshold * 0.45:
+        if best_pair is None or best_score < threshold * 0.45:
             return None, 0.0, 64
         if second_score > -1e8 and (best_score - second_score) < 1.0:
             return None, 0.0, 64
@@ -698,7 +737,7 @@ class BoardTracker:
     def _find_exact_occupancy_sequence_unlocked(
         self,
         start_board: chess.Board,
-        occupied_mask: np.ndarray,
+        cam_bb: int,
         max_depth: int = 2,
     ) -> tuple[chess.Move, ...] | None:
         """Find a unique legal 1-ply or 2-ply sequence matching the live 64-square occupancy."""
@@ -707,7 +746,7 @@ class BoardTracker:
             if m1.promotion is not None and m1.promotion != chess.QUEEN:
                 continue
             start_board.push(m1)
-            if self._occupancy_mismatch_count_unlocked(start_board, occupied_mask) == 0:
+            if (start_board.occupied ^ cam_bb).bit_count() == 0:
                 matches_1.append((m1,))
             start_board.pop()
 
@@ -717,24 +756,19 @@ class BoardTracker:
         if max_depth < 2:
             return None
 
-        # Only consider m1 that fixes at least one mismatch or touches an occupied/empty delta.
-        diff_squares = {
-            sq
-            for sq in range(64)
-            if bool(occupied_mask[self._square_to_grid_rc(sq)]) != (start_board.piece_at(sq) is not None)
-        }
+        diff_bb = start_board.occupied ^ cam_bb
         matches_2: list[tuple[chess.Move, ...]] = []
         for m1 in start_board.legal_moves:
             if m1.promotion is not None and m1.promotion != chess.QUEEN:
                 continue
-            if m1.from_square not in diff_squares and m1.to_square not in diff_squares:
+            if not (diff_bb & ((1 << m1.from_square) | (1 << m1.to_square))):
                 continue
             start_board.push(m1)
             for m2 in start_board.legal_moves:
                 if m2.promotion is not None and m2.promotion != chess.QUEEN:
                     continue
                 start_board.push(m2)
-                if self._occupancy_mismatch_count_unlocked(start_board, occupied_mask) == 0:
+                if (start_board.occupied ^ cam_bb).bit_count() == 0:
                     matches_2.append((m1, m2))
                 start_board.pop()
                 if len(matches_2) > 2:
