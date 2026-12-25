@@ -336,28 +336,41 @@ def eval_to_win_percent(
     """Convert White-perspective Stockfish score to expected Win% (0..100) for the given side."""
     if mate is not None:
         white_wins = mate > 0
-        return 100.0 if (white_wins == for_white) else 0.0
+        # Slight mate-distance gradient so delaying mate (e.g. M1 -> M4) still registers a small drop.
+        mate_dist = max(1, min(20, abs(mate)))
+        if white_wins == for_white:
+            return 100.0 - 0.35 * (mate_dist - 1)
+        return 0.0 + 0.35 * (mate_dist - 1)
     if score_cp is None:
         return 50.0
     side_cp = score_cp if for_white else -score_cp
-    clamped = max(-3000, min(3000, side_cp))
-    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.00368208 * clamped)) - 1.0)
+    clamped = max(-2500, min(2500, side_cp))
+    # Gentler slope (~0.0024) prevents premature 99%+ saturation in +4..+10 winning positions.
+    return 50.0 + 50.0 * (2.0 / (1.0 + math.exp(-0.0024 * clamped)) - 1.0)
 
 
-def move_accuracy_percent(win_before: float, win_after: float) -> float:
-    """Compute single-move accuracy (0..100) from Win% drop using the open Lichess curve."""
-    drop = max(0.0, win_before - win_after)
-    if drop <= 0.01:
+def move_accuracy_percent(
+    win_before: float,
+    win_after: float,
+    cp_loss: int = 0,
+    is_engine_best: bool = False,
+) -> float:
+    """Compute single-move accuracy (0..100) aligned with CAPS2/Lichess scale."""
+    if is_engine_best:
         return 100.0
-    raw = 103.1668 * math.exp(-0.04354 * drop) - 3.1669
+    win_drop = max(0.0, win_before - win_after)
+    # Blend win% drop with a small cp_loss component so sloppy moves in +8 positions aren't 100%.
+    effective_drop = max(win_drop, min(12.0, cp_loss * 0.035))
+    if effective_drop <= 0.15:
+        return 98.5
+    raw = 103.1668 * math.exp(-0.052 * effective_drop) - 3.1669
     return max(0.0, min(100.0, raw))
 
 
 def game_accuracy_percent(move_accuracies: list[float]) -> float | None:
-    """Aggregate per-move accuracies with a bounded harmonic blend so one blunder never dominates."""
+    """Aggregate per-move accuracies using a CAPS-like bounded arithmetic/harmonic blend."""
     if not move_accuracies:
         return None
     arith = sum(move_accuracies) / len(move_accuracies)
-    # Floor at 20.0 prevents a single 0% blunder from collapsing the entire game score.
-    harm = len(move_accuracies) / sum(1.0 / max(20.0, a) for a in move_accuracies)
-    return max(0.0, min(100.0, 0.80 * arith + 0.20 * harm))
+    harm = len(move_accuracies) / sum(1.0 / max(22.0, a) for a in move_accuracies)
+    return max(0.0, min(100.0, 0.72 * arith + 0.28 * harm))

@@ -61,16 +61,19 @@ class SideReviewSummary:
     )
 
 
-def classify_move(win_drop: float, is_engine_best: bool) -> str:
-    if is_engine_best or win_drop <= 0.5:
+def classify_move(win_drop: float, cp_loss: int, is_engine_best: bool) -> str:
+    if is_engine_best:
         return "best"
-    if win_drop <= 2.0:
+    effective_drop = max(win_drop, min(12.0, cp_loss * 0.035))
+    if effective_drop <= 0.35 and cp_loss <= 10:
+        return "best"
+    if effective_drop <= 2.8:
         return "excellent"
-    if win_drop <= 5.0:
+    if effective_drop <= 6.0:
         return "good"
-    if win_drop <= 10.0:
+    if effective_drop <= 11.0:
         return "inaccuracy"
-    if win_drop <= 18.0:
+    if effective_drop <= 18.0:
         return "mistake"
     return "blunder"
 
@@ -200,8 +203,10 @@ class GameReviewTracker:
         entry.eval_after_text = ev_after.score_text
         entry.win_drop = win_drop
         entry.cp_loss = cp_loss
-        entry.accuracy = move_accuracy_percent(win_before, win_after)
-        entry.category = classify_move(win_drop, is_engine_best=False)
+        entry.accuracy = move_accuracy_percent(
+            win_before, win_after, cp_loss=cp_loss, is_engine_best=False
+        )
+        entry.category = classify_move(win_drop, cp_loss, is_engine_best=False)
         entry.evaluated = True
         return True
 

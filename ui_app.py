@@ -2595,9 +2595,8 @@ class ChessAssistantApp:
             elo_str = f"~{summary.estimated_elo}" if summary.estimated_elo is not None else "--"
             sw["meta"].configure(
                 text=(
-                    f"{self._t('review_acpl')} {acpl_str}   "
-                    f"{self._t('review_elo')} {elo_str}\n"
-                    f"{self._t('review_moves')} {summary.total_moves}"
+                    f"{self._t('review_acpl')} {acpl_str}\n"
+                    f"{self._t('review_elo')} {elo_str}  |  {self._t('review_moves')} {summary.total_moves}"
                 )
             )
 
