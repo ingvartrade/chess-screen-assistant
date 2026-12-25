@@ -1125,7 +1125,7 @@ class ChessAssistantApp:
             drag_widget.bind("<B1-Motion>", self._on_mini_drag_motion)
             drag_widget.bind("<ButtonRelease-1>", self._on_mini_drag_end)
 
-        # Status line
+        # Status line + quick White/Black side switcher
         st_row = tk.Frame(inner, bg=COLORS["panel"])
         st_row.pack(fill=tk.X)
 
@@ -1146,6 +1146,26 @@ class ChessAssistantApp:
             anchor="w",
         )
         self._mini_status_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        self._mini_black_btn = self._make_button(
+            st_row,
+            self._t("black"),
+            lambda: self._set_player_color("black"),
+            font=("Segoe UI", 7, "bold"),
+            padx=5,
+            pady=1,
+        )
+        self._mini_black_btn.pack(side=tk.RIGHT, padx=(2, 0))
+
+        self._mini_white_btn = self._make_button(
+            st_row,
+            self._t("white"),
+            lambda: self._set_player_color("white"),
+            font=("Segoe UI", 7, "bold"),
+            padx=5,
+            pady=1,
+        )
+        self._mini_white_btn.pack(side=tk.RIGHT)
 
         # Main move + eval row
         mid = tk.Frame(inner, bg=COLORS["panel"], pady=4)
@@ -1396,6 +1416,16 @@ class ChessAssistantApp:
         )
         self._mini_board_btn.bind("<Enter>", lambda _e, h=b_hv: self._mini_board_btn.configure(bg=h))
         self._mini_board_btn.bind("<Leave>", lambda _e, b=b_bg: self._mini_board_btn.configure(bg=b))
+
+        is_white_side = self.config.player_color == "white"
+        w_bg = COLORS["accent"] if is_white_side else COLORS["btn"]
+        w_fg = "#FFFFFF" if is_white_side else COLORS["text_muted"]
+        bl_bg = COLORS["accent"] if not is_white_side else COLORS["btn"]
+        bl_fg = "#FFFFFF" if not is_white_side else COLORS["text_muted"]
+        self._mini_white_btn.configure(text=self._t("white"), bg=w_bg, fg=w_fg)
+        self._mini_white_btn.bind("<Leave>", lambda _e, b=w_bg: self._mini_white_btn.configure(bg=b))
+        self._mini_black_btn.configure(text=self._t("black"), bg=bl_bg, fg=bl_fg)
+        self._mini_black_btn.bind("<Leave>", lambda _e, b=bl_bg: self._mini_black_btn.configure(bg=b))
 
     # ------------------------------------------------------------------
     # Language switching
@@ -2014,6 +2044,8 @@ class ChessAssistantApp:
         save_config(self.config, DEFAULT_CONFIG_PATH)
         self._update_color_buttons()
         self._refresh_board_view()
+        self._refresh_accuracy_display()
+        self._sync_mini_hud()
         if self._last_analysis is not None:
             self.eval_bar.set_eval(
                 self._last_analysis.score_cp,
