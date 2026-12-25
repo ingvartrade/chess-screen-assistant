@@ -9,6 +9,7 @@ from typing import Literal
 import chess
 import numpy as np
 
+from piece_recognizer import PieceRecognizer
 from screen_capture import (
     compute_frame_diff,
     compute_square_diff_matrix,
@@ -72,6 +73,7 @@ class BoardTracker:
         self._pending_count: int = 0
         self._ambiguous_count: int = 0
         self._last_sync_matched: int = 64
+        self._recognizer = PieceRecognizer()
 
     @property
     def player_color(self) -> str:
@@ -228,16 +230,36 @@ class BoardTracker:
             return True
 
     def sync_with_live_frame(self, frame_bgr: np.ndarray) -> SyncResult:
-        """Compare live screen occupancy with chess.Board and auto-recover 1-2 missed/wrong moves."""
+        """Sync chess.Board with live screen: auto-recover 1-2 moves or read all 64 squares directly."""
         occ_energy = compute_square_occupancy_matrix(frame_bgr)
         occupied_mask = detect_occupied_squares(occ_energy)
 
         with self._lock:
+            player_color = self._player_color
+            board_snap = self._board.copy(stack=True)
             cam_bb = self._mask_to_bitboard_unlocked(occupied_mask)
             mismatch_now = (self._board.occupied ^ cam_bb).bit_count()
-            self._last_sync_matched = 64 - mismatch_now
 
-            if mismatch_now == 0:
+        # Check full piece-level accuracy (catches captured/replaced pieces on same square, e.g. missing Queen).
+        piece_mismatch = self._recognizer.count_piece_mismatches(
+            frame_bgr, board_snap, player_color
+        )
+        effective_mismatch = (
+            max(mismatch_now, piece_mismatch) if piece_mismatch is not None else mismatch_now
+        )
+
+        with self._lock:
+            self._last_sync_matched = 64 - effective_mismatch
+
+            # Auto-calibrate templates if we are on the starting position and occupancy matches 64/64.
+            if (
+                mismatch_now == 0
+                and self._board.board_fen() == chess.STARTING_BOARD_FEN
+                and not self._recognizer.is_calibrated
+            ):
+                self._recognizer.calibrate_from_board(frame_bgr, self._board, self._player_color)
+
+            if effective_mismatch == 0:
                 self._reference_frame = frame_bgr.copy()
                 self._last_frame = frame_bgr.copy()
                 self._reset_pending_unlocked()
@@ -248,27 +270,38 @@ class BoardTracker:
                     message="Доска полностью синхронизирована с экраном (64/64 клеток).",
                 )
 
-            # 1. Try 1-ply or 2-ply forward recovery from current board.
-            seq = self._find_exact_occupancy_sequence_unlocked(
-                self._board, cam_bb, max_depth=2
-            )
-            if seq is not None:
-                applied = self._push_sequence_unlocked(seq, frame_bgr)
-                self._last_sync_matched = 64
-                moves_str = " ".join(san for _, san in applied)
-                return SyncResult(
-                    ok=True,
-                    recovered=True,
-                    sync_matched=64,
-                    applied_moves=applied,
-                    message=f"Автосинхронизация догнала ходы: {moves_str} (64/64).",
+            # 1. Try 1-ply or 2-ply forward recovery from current board (verifying piece types if calibrated).
+            if mismatch_now > 0:
+                seq = self._find_exact_occupancy_sequence_unlocked(
+                    self._board, cam_bb, max_depth=2
                 )
+                if seq is not None:
+                    trial_after = self._board.copy(stack=False)
+                    for mv in seq:
+                        trial_after.push(mv)
+                    pm = self._recognizer.count_piece_mismatches(
+                        frame_bgr, trial_after, self._player_color
+                    )
+                    if pm is None or pm == 0:
+                        applied = self._push_sequence_unlocked(seq, frame_bgr)
+                        self._last_sync_matched = 64
+                        moves_str = " ".join(san for _, san in applied)
+                        return SyncResult(
+                            ok=True,
+                            recovered=True,
+                            sync_matched=64,
+                            applied_moves=applied,
+                            message=f"Автосинхронизация догнала ходы: {moves_str} (64/64).",
+                        )
 
             # 2. Try undoing 1 potentially hallucinated move and finding exact 1-ply or 2-ply match.
             if self._board.move_stack:
                 trial = self._board.copy(stack=True)
                 trial.pop()
-                if (trial.occupied ^ cam_bb).bit_count() == 0:
+                pm_undo = self._recognizer.count_piece_mismatches(
+                    frame_bgr, trial, self._player_color
+                )
+                if (trial.occupied ^ cam_bb).bit_count() == 0 and (pm_undo is None or pm_undo == 0):
                     self._board.pop()
                     if self._san_history:
                         self._san_history.pop()
@@ -287,29 +320,56 @@ class BoardTracker:
                     trial, cam_bb, max_depth=2
                 )
                 if alt_seq is not None:
-                    self._board.pop()
-                    if self._san_history:
-                        self._san_history.pop()
-                    applied = self._push_sequence_unlocked(alt_seq, frame_bgr)
-                    self._last_sync_matched = 64
-                    moves_str = " ".join(san for _, san in applied)
-                    return SyncResult(
-                        ok=True,
-                        recovered=True,
-                        sync_matched=64,
-                        applied_moves=applied,
-                        message=f"Автосинхронизация исправила последний ход на: {moves_str} (64/64).",
+                    trial_alt = trial.copy(stack=False)
+                    for mv in alt_seq:
+                        trial_alt.push(mv)
+                    pm_alt = self._recognizer.count_piece_mismatches(
+                        frame_bgr, trial_alt, self._player_color
                     )
+                    if pm_alt is None or pm_alt == 0:
+                        self._board.pop()
+                        if self._san_history:
+                            self._san_history.pop()
+                        applied = self._push_sequence_unlocked(alt_seq, frame_bgr)
+                        self._last_sync_matched = 64
+                        moves_str = " ".join(san for _, san in applied)
+                        return SyncResult(
+                            ok=True,
+                            recovered=True,
+                            sync_matched=64,
+                            applied_moves=applied,
+                            message=f"Автосинхронизация исправила последний ход на: {moves_str} (64/64).",
+                        )
 
+        # 3. Full visual 64-square board scan: directly read every piece currently on the screen!
+        turn_color = chess.WHITE if player_color == "white" else chess.BLACK
+        scanned_board, piece_count, scan_msg = self._recognizer.recognize_board(
+            frame_bgr, player_color, turn_color
+        )
+        if scanned_board is not None:
+            with self._lock:
+                self._board = scanned_board
+                self._san_history.clear()
+                self._reference_frame = frame_bgr.copy()
+                self._last_frame = frame_bgr.copy()
+                self._reset_pending_unlocked()
+                self._last_sync_matched = 64
+            logger.info("Full visual board rescan succeeded: %d pieces | FEN=%s", piece_count, scanned_board.fen())
             return SyncResult(
-                ok=False,
-                recovered=False,
-                sync_matched=64 - mismatch_now,
-                message=(
-                    f"Рассинхронизация: не совпадает {mismatch_now} клеток из 64. "
-                    "Вставьте список ходов (PGN) или FEN из партии для точной синхронизации."
-                ),
+                ok=True,
+                recovered=True,
+                sync_matched=64,
+                message=f"Полное считывание доски с экрана: {piece_count} фигур (64/64).",
             )
+
+        return SyncResult(
+            ok=False,
+            recovered=False,
+            sync_matched=64 - effective_mismatch,
+            message=(
+                f"Рассинхронизация: не совпадает {effective_mismatch} клеток из 64. {scan_msg}"
+            ),
+        )
 
     def process_frame(self, frame_bgr: np.ndarray) -> TrackerEvent:
         """Analyze a newly captured board frame without holding the lock during CV work."""
@@ -330,6 +390,11 @@ class BoardTracker:
         sync_matched = 64 - mismatch_now
 
         if ref_frame is None:
+            if (
+                mismatch_now == 0
+                and board_snap.board_fen() == chess.STARTING_BOARD_FEN
+            ):
+                self._recognizer.calibrate_from_board(frame_bgr, board_snap, player_color)
             with self._lock:
                 self._reference_frame = frame_bgr.copy()
                 self._last_frame = frame_bgr.copy()
