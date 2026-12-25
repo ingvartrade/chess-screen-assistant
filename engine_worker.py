@@ -354,9 +354,10 @@ def move_accuracy_percent(win_before: float, win_after: float) -> float:
 
 
 def game_accuracy_percent(move_accuracies: list[float]) -> float | None:
-    """Aggregate per-move accuracies using blended arithmetic and harmonic mean."""
+    """Aggregate per-move accuracies with a bounded harmonic blend so one blunder never dominates."""
     if not move_accuracies:
         return None
     arith = sum(move_accuracies) / len(move_accuracies)
-    harm = len(move_accuracies) / sum(1.0 / max(1.0, a) for a in move_accuracies)
-    return max(0.0, min(100.0, 0.65 * arith + 0.35 * harm))
+    # Floor at 20.0 prevents a single 0% blunder from collapsing the entire game score.
+    harm = len(move_accuracies) / sum(1.0 / max(20.0, a) for a in move_accuracies)
+    return max(0.0, min(100.0, 0.80 * arith + 0.20 * harm))

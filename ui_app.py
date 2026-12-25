@@ -361,6 +361,8 @@ class ChessAssistantApp:
         self._review_widgets: dict[str, object] = {}
 
         self._mini_win: tk.Toplevel | None = None
+        self._mini_board_visible = False
+        self._mini_board_canvas: ChessBoardCanvas | None = None
         self._mini_drag_x = 0
         self._mini_drag_y = 0
 
@@ -1019,7 +1021,19 @@ class ChessAssistantApp:
             fg="#FFFFFF",
             pady=5,
         )
-        self.save_settings_btn.grid(row=2, column=0, columnspan=2, sticky="ew")
+        self.save_settings_btn.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+
+        self.low_pc_btn = self._make_button(
+            parent,
+            "",
+            self._apply_low_pc_preset,
+            bg=COLORS["panel_alt"],
+            hover_bg=COLORS["btn_hover"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 8, "bold"),
+            pady=4,
+        )
+        self.low_pc_btn.grid(row=3, column=0, columnspan=2, sticky="ew")
 
     # ------------------------------------------------------------------
     # Mini HUD (always-on-top compact floating window for single monitor)
@@ -1036,7 +1050,8 @@ class ChessAssistantApp:
         win.attributes("-topmost", True)
         win.configure(bg=COLORS["border"])
 
-        w, h = 296, 172
+        w = 296
+        h = 446 if self._mini_board_visible else 174
         if self.config.mini_x is not None and self.config.mini_y is not None:
             pos_x, pos_y = self.config.mini_x, self.config.mini_y
         else:
@@ -1196,6 +1211,7 @@ class ChessAssistantApp:
         btn_bar.columnconfigure(0, weight=1)
         btn_bar.columnconfigure(1, weight=1)
         btn_bar.columnconfigure(2, weight=1)
+        btn_bar.columnconfigure(3, weight=1)
 
         self._mini_start_btn = self._make_button(
             btn_bar,
@@ -1205,10 +1221,10 @@ class ChessAssistantApp:
             hover_bg=COLORS["amber_hover"] if self._capture_running.is_set() else COLORS["accent_hover"],
             fg="#18150D" if self._capture_running.is_set() else "#FFFFFF",
             font=("Segoe UI", 8, "bold"),
-            padx=4,
+            padx=3,
             pady=3,
         )
-        self._mini_start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 3))
+        self._mini_start_btn.grid(row=0, column=0, sticky="ew", padx=(0, 2))
 
         self._mini_sync_btn = self._make_button(
             btn_bar,
@@ -1218,23 +1234,59 @@ class ChessAssistantApp:
             hover_bg=COLORS["sync_btn_hover"],
             fg="#FFFFFF",
             font=("Segoe UI", 8, "bold"),
-            padx=4,
+            padx=3,
             pady=3,
         )
-        self._mini_sync_btn.grid(row=0, column=1, sticky="ew", padx=3)
+        self._mini_sync_btn.grid(row=0, column=1, sticky="ew", padx=2)
+
+        self._mini_board_btn = self._make_button(
+            btn_bar,
+            self._t("btn_mini_board"),
+            self._toggle_mini_board,
+            bg=COLORS["accent"] if self._mini_board_visible else COLORS["btn"],
+            hover_bg=COLORS["accent_hover"] if self._mini_board_visible else COLORS["btn_hover"],
+            fg="#FFFFFF" if self._mini_board_visible else COLORS["text"],
+            font=("Segoe UI", 8, "bold"),
+            padx=3,
+            pady=3,
+        )
+        self._mini_board_btn.grid(row=0, column=2, sticky="ew", padx=2)
 
         self._mini_expand_btn = self._make_button(
             btn_bar,
             self._t("btn_expand"),
             self._exit_mini_mode,
             font=("Segoe UI", 8, "bold"),
-            padx=4,
+            padx=3,
             pady=3,
         )
-        self._mini_expand_btn.grid(row=0, column=2, sticky="ew", padx=(3, 0))
+        self._mini_expand_btn.grid(row=0, column=3, sticky="ew", padx=(2, 0))
+
+        # Optional compact 8x8 board inside Mini HUD
+        self._mini_board_frame = tk.Frame(inner, bg=COLORS["panel"], pady=6)
+        self._mini_board_canvas = ChessBoardCanvas(self._mini_board_frame, size=262)
+        self._mini_board_canvas.pack()
+        if self._mini_board_visible:
+            self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
 
         self._mini_win = win
         self._sync_mini_hud()
+        self._refresh_board_view()
+
+    def _toggle_mini_board(self) -> None:
+        if self._mini_win is None or not self._mini_win.winfo_exists():
+            return
+        self._mini_board_visible = not self._mini_board_visible
+        x = self._mini_win.winfo_x()
+        y = self._mini_win.winfo_y()
+        if self._mini_board_visible:
+            self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
+            self._mini_win.geometry(f"296x446+{x}+{y}")
+        else:
+            self._mini_board_frame.pack_forget()
+            self._mini_win.geometry(f"296x174+{x}+{y}")
+        self._sync_mini_hud()
+        self._refresh_board_view()
 
     def _exit_mini_mode(self) -> None:
         if self._mini_win is not None and self._mini_win.winfo_exists():
@@ -1243,6 +1295,7 @@ class ChessAssistantApp:
             save_config(self.config, DEFAULT_CONFIG_PATH)
             self._mini_win.destroy()
         self._mini_win = None
+        self._mini_board_canvas = None
         self.root.deiconify()
         self.root.lift()
 
@@ -1310,6 +1363,14 @@ class ChessAssistantApp:
         self._mini_start_btn.bind("<Leave>", lambda _e, b=bg: self._mini_start_btn.configure(bg=b))
         self._mini_sync_btn.configure(text=self._t("btn_live_sync"))
         self._mini_expand_btn.configure(text=self._t("btn_expand"))
+        b_bg = COLORS["accent"] if self._mini_board_visible else COLORS["btn"]
+        b_hv = COLORS["accent_hover"] if self._mini_board_visible else COLORS["btn_hover"]
+        b_fg = "#FFFFFF" if self._mini_board_visible else COLORS["text"]
+        self._mini_board_btn.configure(
+            text=self._t("btn_mini_board"), bg=b_bg, activebackground=b_hv, fg=b_fg
+        )
+        self._mini_board_btn.bind("<Enter>", lambda _e, h=b_hv: self._mini_board_btn.configure(bg=h))
+        self._mini_board_btn.bind("<Leave>", lambda _e, b=b_bg: self._mini_board_btn.configure(bg=b))
 
     # ------------------------------------------------------------------
     # Language switching
@@ -1370,6 +1431,7 @@ class ChessAssistantApp:
         for key, lbl in self._settings_labels.items():
             lbl.configure(text=self._t(key))
         self.save_settings_btn.configure(text=self._t("btn_save_settings"))
+        self.low_pc_btn.configure(text=self._t("btn_low_pc"))
 
         self.status_label.configure(text=self._t(self._status_key))
         self._update_sync_badge(self._last_sync_matched)
@@ -1835,6 +1897,19 @@ class ChessAssistantApp:
             hint_from=hint_from,
             hint_to=hint_to,
         )
+        if (
+            self._mini_board_canvas is not None
+            and self._mini_win is not None
+            and self._mini_win.winfo_exists()
+            and self._mini_board_visible
+        ):
+            self._mini_board_canvas.set_state(
+                board=board,
+                orientation_color=self.config.player_color,
+                last_move=last_move,
+                hint_from=hint_from,
+                hint_to=hint_to,
+            )
 
         turn_str = self._t("turn_white") if board.turn == chess.WHITE else self._t("turn_black")
         check_str = self._t("check_tag") if board.is_check() else ""
@@ -2271,6 +2346,14 @@ class ChessAssistantApp:
             )
 
         self.detail_label.configure(text=self._t("msg_settings_saved"))
+
+    def _apply_low_pc_preset(self) -> None:
+        self.threads_var.set("1")
+        self.hash_var.set("32")
+        self.movetime_var.set("350")
+        self.poll_var.set("400")
+        self._apply_settings()
+        self.detail_label.configure(text=self._t("msg_low_pc_applied"))
 
     def _open_review_window(self) -> None:
         if self._review_win is not None and self._review_win.winfo_exists():
