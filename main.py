@@ -42,6 +42,12 @@ def _enable_windows_dpi_awareness() -> None:
     if sys.platform != "win32":
         return
     try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            "ingvartrade.ChessScreenAssistant.1"
+        )
+    except Exception:
+        pass
+    try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:
         try:

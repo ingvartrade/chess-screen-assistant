@@ -38,18 +38,35 @@ foreach ($cfgFile in @("config.json", "piece_templates.npz")) {
     }
 }
 
+$DistIcon = Join-Path $DistDir "assets\icon.ico"
+if (Test-Path $IconPath) {
+    New-Item -ItemType Directory -Path (Join-Path $DistDir "assets") -Force | Out-Null
+    Copy-Item $IconPath $DistIcon -Force
+}
+
 if ($CreateShortcuts) {
     $WshShell = New-Object -ComObject WScript.Shell
     $DesktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Chess Screen Assistant.lnk"
     $StartMenuLnk = Join-Path ([Environment]::GetFolderPath("Programs")) "Chess Screen Assistant.lnk"
 
     foreach ($lnkPath in @($DesktopLnk, $StartMenuLnk)) {
+        if (Test-Path $lnkPath) {
+            Remove-Item $lnkPath -Force
+        }
         $sc = $WshShell.CreateShortcut($lnkPath)
         $sc.TargetPath = $ExePath
         $sc.WorkingDirectory = $DistDir
-        $sc.IconLocation = "$ExePath,0"
+        if (Test-Path $DistIcon) {
+            $sc.IconLocation = "$DistIcon,0"
+        } else {
+            $sc.IconLocation = "$ExePath,0"
+        }
         $sc.Description = "Local Chess Screen Assistant with Stockfish"
         $sc.Save()
+    }
+    # Notify Windows Explorer to refresh desktop shortcut icons immediately.
+    if (Test-Path "$env:SystemRoot\System32\ie4uinit.exe") {
+        & "$env:SystemRoot\System32\ie4uinit.exe" -show 2>$null
     }
     Write-Output "Shortcuts created: Desktop and Start Menu."
 }
