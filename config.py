@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from i18n import normalize_lang
+from chess_com_masker import ACCURACY_GAP_CHOICES, MAX_BRILLIANT_HARD_CAP
 
 
 def get_app_dir() -> Path:
@@ -63,11 +64,39 @@ class AppConfig:
     # Опциональная функция ослабления точности бота (выключена по умолчанию)
     accuracy_limit_enabled: bool = False
     accuracy_limit_percent: int = 80
+    # Настройки модуля адаптивной маскировки под Chess.com
+    masker_enabled: bool = False
+    masker_accuracy_gap: int = 5
+    masker_max_brilliant: int = 1
+    masker_overlay_visible: bool = True
+    masker_overlay_x: int | None = None
+    masker_overlay_y: int | None = None
+    # Статистика соперника (опционально: ник на Chess.com для PubAPI или ручной ввод)
+    opponent_username: str = ""
+    opponent_manual_accuracy: float | None = None
+    opponent_manual_rating: int | None = None
+    opponent_manual_best_moves: int | None = None
 
     def normalized(self) -> AppConfig:
         color = self.player_color.lower().strip()
         if color not in ("white", "black"):
             color = "white"
+
+        raw_gap = int(self.masker_accuracy_gap)
+        if raw_gap not in ACCURACY_GAP_CHOICES:
+            raw_gap = min(ACCURACY_GAP_CHOICES, key=lambda x: abs(x - raw_gap))
+
+        manual_acc: float | None = None
+        if self.opponent_manual_accuracy is not None:
+            manual_acc = round(max(0.0, min(100.0, float(self.opponent_manual_accuracy))), 1)
+
+        manual_rating: int | None = None
+        if self.opponent_manual_rating is not None:
+            manual_rating = max(100, min(3200, int(self.opponent_manual_rating)))
+
+        manual_best: int | None = None
+        if self.opponent_manual_best_moves is not None:
+            manual_best = max(0, min(200, int(self.opponent_manual_best_moves)))
 
         return AppConfig(
             stockfish_path=str(self.stockfish_path or "").strip(),
@@ -90,6 +119,16 @@ class AppConfig:
             mini_board_visible=bool(self.mini_board_visible),
             accuracy_limit_enabled=bool(self.accuracy_limit_enabled),
             accuracy_limit_percent=max(0, min(100, int(self.accuracy_limit_percent))),
+            masker_enabled=bool(self.masker_enabled),
+            masker_accuracy_gap=raw_gap,
+            masker_max_brilliant=max(0, min(MAX_BRILLIANT_HARD_CAP, int(self.masker_max_brilliant))),
+            masker_overlay_visible=bool(self.masker_overlay_visible),
+            masker_overlay_x=int(self.masker_overlay_x) if self.masker_overlay_x is not None else None,
+            masker_overlay_y=int(self.masker_overlay_y) if self.masker_overlay_y is not None else None,
+            opponent_username=str(self.opponent_username or "").strip(),
+            opponent_manual_accuracy=manual_acc,
+            opponent_manual_rating=manual_rating,
+            opponent_manual_best_moves=manual_best,
         )
 
 
@@ -181,6 +220,46 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
             ),
             accuracy_limit_percent=int(
                 raw.get("accuracy_limit_percent", defaults.accuracy_limit_percent)
+            ),
+            masker_enabled=bool(
+                raw.get("masker_enabled", defaults.masker_enabled)
+            ),
+            masker_accuracy_gap=int(
+                raw.get("masker_accuracy_gap", defaults.masker_accuracy_gap)
+            ),
+            masker_max_brilliant=int(
+                raw.get("masker_max_brilliant", defaults.masker_max_brilliant)
+            ),
+            masker_overlay_visible=bool(
+                raw.get("masker_overlay_visible", defaults.masker_overlay_visible)
+            ),
+            masker_overlay_x=(
+                int(raw["masker_overlay_x"])
+                if raw.get("masker_overlay_x") is not None
+                else None
+            ),
+            masker_overlay_y=(
+                int(raw["masker_overlay_y"])
+                if raw.get("masker_overlay_y") is not None
+                else None
+            ),
+            opponent_username=str(
+                raw.get("opponent_username", defaults.opponent_username) or ""
+            ),
+            opponent_manual_accuracy=(
+                float(raw["opponent_manual_accuracy"])
+                if raw.get("opponent_manual_accuracy") is not None
+                else None
+            ),
+            opponent_manual_rating=(
+                int(raw["opponent_manual_rating"])
+                if raw.get("opponent_manual_rating") is not None
+                else None
+            ),
+            opponent_manual_best_moves=(
+                int(raw["opponent_manual_best_moves"])
+                if raw.get("opponent_manual_best_moves") is not None
+                else None
             ),
         ).normalized()
     except (TypeError, ValueError):

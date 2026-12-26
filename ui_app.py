@@ -12,6 +12,12 @@ import chess
 
 from accuracy_limiter import AccuracyLimitConfig, GameScoreContext
 from board_tracker import BoardTracker, SyncResult, TrackerEvent
+from chess_com_masker import (
+    ChessComMasker,
+    ChessComMaskerSettings,
+    SideGameStats,
+    blend_live_and_external_stats,
+)
 from config import AppConfig, BoardRegion, DEFAULT_CONFIG_PATH, save_config
 from engine_worker import (
     AnalysisResult,
@@ -20,6 +26,7 @@ from engine_worker import (
 )
 from game_review import GameReviewTracker, MOVE_CATEGORIES
 from i18n import LANGUAGES, normalize_lang, tr
+from masking_widget import MaskingControlsPanel, MaskingMiniWindow, OpponentStatsDialog
 from screen_capture import RegionSelectorOverlay, ScreenCapturer
 
 
@@ -364,8 +371,17 @@ class ChessAssistantApp:
         self._mini_win: tk.Toplevel | None = None
         self._mini_board_visible = bool(config.mini_board_visible)
         self._mini_board_canvas: ChessBoardCanvas | None = None
+        self._mini_masker_panel: MaskingControlsPanel | None = None
         self._mini_drag_x = 0
         self._mini_drag_y = 0
+
+        # Плавающее мини-окно адаптивной маскировки под Chess.com (поверх доски)
+        self.chess_com_masker = ChessComMasker()
+        self._masker_win: MaskingMiniWindow | None = None
+        self._masker_overlay_visible = bool(config.masker_overlay_visible)
+        self._masker_manually_positioned = (
+            config.masker_overlay_x is not None and config.masker_overlay_y is not None
+        )
 
         # Состояние тумблера и ползунка ослабления точности (0..100%)
         self.acc_limit_enabled_var = tk.BooleanVar(value=bool(config.accuracy_limit_enabled))
@@ -382,6 +398,7 @@ class ChessAssistantApp:
             hash_mb=self.config.hash_mb,
             on_result=lambda res: self._ui_queue.put(("analysis", res)),
             on_state_change=lambda st: self._ui_queue.put(("engine_state", st)),
+            chess_com_masker=self.chess_com_masker,
         )
         self.engine_worker.start()
 
@@ -390,9 +407,13 @@ class ChessAssistantApp:
         self._refresh_board_view()
         self._update_history_view()
         self._set_status("status_paused", self._t("msg_press_start"))
+        self._refresh_masking_ui()
 
+        self.root.bind("<Configure>", self._on_root_configure)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(40, self._process_ui_queue)
+        if self._masker_overlay_visible:
+            self.root.after(140, self._show_masking_overlay)
 
     def _t(self, key: str, **kwargs: object) -> str:
         return tr(self.lang, key, **kwargs)
@@ -887,6 +908,17 @@ class ChessAssistantApp:
         )
         self.review_btn.grid(row=4, column=1, sticky="ew", padx=(4, 0))
 
+        self.masker_overlay_btn = self._make_button(
+            controls,
+            "",
+            self._toggle_masking_overlay,
+            bg="#2B4257",
+            hover_bg="#365470",
+            fg="#FFFFFF",
+            pady=5,
+        )
+        self.masker_overlay_btn.grid(row=5, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+
         # Компактная карточка настройки функции ослабления точности (тумблер + ползунок 0-100%)
         self.acc_limit_card = tk.Frame(
             right,
@@ -1359,6 +1391,24 @@ class ChessAssistantApp:
         self._mini_acc_slider.bind("<ButtonRelease-1>", self._on_accuracy_slider_commit)
         self._mini_acc_slider.bind("<KeyRelease>", self._on_accuracy_slider_commit)
 
+        # Компактная панель адаптивной маскировки Chess.com прямо в Mini HUD
+        self._mini_masker_panel = MaskingControlsPanel(
+            inner,
+            lang=self.lang,
+            enabled=bool(self.config.masker_enabled),
+            accuracy_gap=int(self.config.masker_accuracy_gap),
+            on_toggle=self._toggle_chess_com_masker,
+            on_gap_change=self._set_masker_accuracy_gap,
+            on_open_opponent_dialog=self._open_opponent_stats_dialog,
+            compact_header=True,
+            bg=COLORS["panel"],
+        )
+        self._mini_masker_panel.pack(fill=tk.X, pady=(2, 2))
+        self._mini_masker_panel.bind(
+            "<<MaskingExpandedChanged>>",
+            lambda _e: self._resize_mini_hud(),
+        )
+
         # Two-row quick controls bar (fits cleanly at all Windows DPI scales)
         btn_bar = tk.Frame(inner, bg=COLORS["panel"])
         btn_bar.pack(fill=tk.X, pady=(4, 0))
@@ -1447,20 +1497,31 @@ class ChessAssistantApp:
         self._sync_mini_hud()
         self._refresh_board_view()
 
+    def _resize_mini_hud(self) -> None:
+        """Динамически пересчитывает высоту Mini HUD с учётом раскрытой панели маскировки и доски."""
+        if self._mini_win is None or not self._mini_win.winfo_exists():
+            return
+        self._mini_win.update_idletasks()
+        x = self._mini_win.winfo_x()
+        y = self._mini_win.winfo_y()
+        self._mini_win.geometry(f"316x532+{x}+{y}")
+        req_h = max(250, self._mini_win.winfo_reqheight())
+        if not self._mini_board_visible:
+            # В скрытом состоянии учитываем высоту без фрейма доски.
+            req_h = min(req_h, 420)
+        self._mini_win.geometry(f"316x{req_h}+{x}+{y}")
+
     def _toggle_mini_board(self) -> None:
         if self._mini_win is None or not self._mini_win.winfo_exists():
             return
         self._mini_board_visible = not self._mini_board_visible
         self.config.mini_board_visible = self._mini_board_visible
         save_config(self.config, DEFAULT_CONFIG_PATH)
-        x = self._mini_win.winfo_x()
-        y = self._mini_win.winfo_y()
         if self._mini_board_visible:
             self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
-            self._mini_win.geometry(f"316x532+{x}+{y}")
         else:
             self._mini_board_frame.pack_forget()
-            self._mini_win.geometry(f"316x242+{x}+{y}")
+        self._resize_mini_hud()
         self._mini_win.update_idletasks()
         self._sync_mini_hud()
         self._refresh_board_view()
@@ -1473,8 +1534,15 @@ class ChessAssistantApp:
             self._mini_win.destroy()
         self._mini_win = None
         self._mini_board_canvas = None
+        self._mini_masker_panel = None
         self.root.deiconify()
         self.root.lift()
+        if self._masker_overlay_visible:
+            if self._masker_win is not None and self._masker_win.winfo_exists():
+                self._masker_win.deiconify()
+                self._masker_win.lift()
+            else:
+                self._show_masking_overlay()
 
     def _on_mini_drag_start(self, event: tk.Event) -> None:
         self._mini_drag_x = event.x_root - (self._mini_win.winfo_x() if self._mini_win else 0)
@@ -1561,6 +1629,249 @@ class ChessAssistantApp:
         self._mini_black_btn.configure(text=self._t("black"), bg=bl_bg, fg=bl_fg)
         self._mini_black_btn.bind("<Leave>", lambda _e, b=bl_bg: self._mini_black_btn.configure(bg=b))
         self._refresh_accuracy_limit_controls()
+        self._refresh_masking_ui()
+
+    # ------------------------------------------------------------------
+    # Chess.com Adaptive Masking (мини-окно поверх доски + интеграция)
+    # ------------------------------------------------------------------
+    def _build_masker_settings(self) -> ChessComMaskerSettings:
+        """Формирует текущие настройки адаптивной маскировки под Chess.com."""
+        return ChessComMaskerSettings(
+            enabled=bool(self.config.masker_enabled),
+            accuracy_gap=int(self.config.masker_accuracy_gap),
+            max_brilliant_moves=int(self.config.masker_max_brilliant),
+        )
+
+    def _build_external_opponent_stats(self) -> SideGameStats | None:
+        """Возвращает внешние/ручные ориентиры соперника (API или ручной ввод), если заданы."""
+        has_manual = (
+            self.config.opponent_manual_accuracy is not None
+            or self.config.opponent_manual_rating is not None
+            or self.config.opponent_manual_best_moves is not None
+        )
+        if not has_manual and not self.config.opponent_username:
+            return None
+        return SideGameStats(
+            accuracy=self.config.opponent_manual_accuracy,
+            game_rating=self.config.opponent_manual_rating,
+            elo=self.config.opponent_manual_rating,
+            best_moves=self.config.opponent_manual_best_moves or 0,
+            username=self.config.opponent_username,
+            source="manual" if has_manual else "api",
+        )
+
+    def _build_opponent_and_player_stats(self) -> tuple[SideGameStats, SideGameStats]:
+        """Собирает объединённую статистику противника и игрока в формате Chess.com."""
+        is_white = self.config.player_color == "white"
+        ext_opp = self._build_external_opponent_stats()
+        opp_prior = (
+            ext_opp.game_rating
+            if (ext_opp is not None and ext_opp.game_rating is not None)
+            else (ext_opp.elo if ext_opp is not None else None)
+        )
+        live_opp = self.review_tracker.get_side_stats(not is_white, prior_rating=opp_prior)
+        live_plr = self.review_tracker.get_side_stats(is_white)
+        opp_stats = blend_live_and_external_stats(live_opp, ext_opp)
+        return opp_stats, live_plr
+
+    def _show_masking_overlay(self) -> None:
+        """Открывает компактное плавающее мини-окно маскировки поверх доски."""
+        if self._mini_win is not None and self._mini_win.winfo_exists():
+            return
+        if self._masker_win is not None and self._masker_win.winfo_exists():
+            self._masker_win.deiconify()
+            self._masker_win.lift()
+            self._refresh_masking_ui()
+            return
+
+        win = MaskingMiniWindow(
+            master=self.root,
+            lang=self.lang,
+            enabled=bool(self.config.masker_enabled),
+            accuracy_gap=int(self.config.masker_accuracy_gap),
+            on_toggle=self._toggle_chess_com_masker,
+            on_gap_change=self._set_masker_accuracy_gap,
+            on_open_opponent_dialog=self._open_opponent_stats_dialog,
+            on_close=self._on_masker_overlay_closed,
+            on_moved=self._on_masker_overlay_moved,
+            initial_x=self.config.masker_overlay_x,
+            initial_y=self.config.masker_overlay_y,
+        )
+        self._masker_win = win
+        self._masker_overlay_visible = True
+        self.config.masker_overlay_visible = True
+        if not self._masker_manually_positioned:
+            self.root.update_idletasks()
+            win.position_over_board(self.board_canvas)
+        self._refresh_masking_ui()
+
+    def _hide_masking_overlay(self) -> None:
+        """Скрывает плавающее мини-окно маскировки."""
+        self._masker_overlay_visible = False
+        self.config.masker_overlay_visible = False
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+        if self._masker_win is not None and self._masker_win.winfo_exists():
+            self._masker_win.destroy()
+        self._masker_win = None
+        self._refresh_masking_ui()
+
+    def _toggle_masking_overlay(self) -> None:
+        if self._masker_win is not None and self._masker_win.winfo_exists():
+            self._hide_masking_overlay()
+        else:
+            self._masker_overlay_visible = True
+            self.config.masker_overlay_visible = True
+            save_config(self.config, DEFAULT_CONFIG_PATH)
+            self._show_masking_overlay()
+
+    def _on_masker_overlay_closed(self) -> None:
+        self._hide_masking_overlay()
+
+    def _on_masker_overlay_moved(self, x: int, y: int) -> None:
+        self._masker_manually_positioned = True
+        self.config.masker_overlay_x = int(x)
+        self.config.masker_overlay_y = int(y)
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+
+    def _on_root_configure(self, event: tk.Event) -> None:
+        """При перемещении главного окна удерживает плавающее мини-окно поверх доски."""
+        if event.widget is not self.root:
+            return
+        if (
+            self._masker_win is not None
+            and self._masker_win.winfo_exists()
+            and not self._masker_manually_positioned
+            and self.root.state() != "iconic"
+        ):
+            self._masker_win.position_over_board(self.board_canvas)
+
+    def _toggle_chess_com_masker(self) -> None:
+        """Включает или выключает режим адаптивной маскировки под Chess.com."""
+        self.config.masker_enabled = not bool(self.config.masker_enabled)
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+        self._refresh_masking_ui()
+        self._notify_masker_changed()
+
+    def _set_masker_accuracy_gap(self, gap: int) -> None:
+        """Устанавливает выбранный разрыв точности с противником (+2%, +5%, +10%)."""
+        self.config.masker_accuracy_gap = int(gap)
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+        self._refresh_masking_ui()
+        self._notify_masker_changed()
+
+    def _open_opponent_stats_dialog(self) -> None:
+        """Открывает компактный диалог загрузки/ввода статистики соперника (API или вручную)."""
+        parent = self._active_parent()
+        opp_stats, _ = self._build_opponent_and_player_stats()
+        OpponentStatsDialog(
+            parent=parent,
+            lang=self.lang,
+            current_username=self.config.opponent_username,
+            current_manual_acc=self.config.opponent_manual_accuracy,
+            current_manual_rating=self.config.opponent_manual_rating,
+            current_manual_best=self.config.opponent_manual_best_moves,
+            live_opp_stats=opp_stats,
+            on_apply=self._apply_opponent_stats,
+        )
+
+    def _apply_opponent_stats(
+        self,
+        username: str,
+        manual_acc: float | None,
+        manual_rating: int | None,
+        manual_best: int | None,
+    ) -> None:
+        """Сохраняет полученные от пользователя или из PubAPI параметры соперника."""
+        self.config.opponent_username = username.strip()
+        self.config.opponent_manual_accuracy = manual_acc
+        self.config.opponent_manual_rating = manual_rating
+        self.config.opponent_manual_best_moves = manual_best
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+        self._refresh_masking_ui()
+        if self._engine_ready and self.tracker.is_player_turn() and not self.tracker.is_game_over():
+            self._request_engine_analysis(manual=self._manual_analysis_requested)
+
+    def _refresh_masking_ui(self) -> None:
+        """Синхронизирует статус во всех виджетах маскировки (оверлей, Mini HUD, главная кнопка)."""
+        opp_stats, plr_stats = self._build_opponent_and_player_stats()
+        masker_cfg = self._build_masker_settings()
+        cur_rat, target_rat, br_used, br_max = self.chess_com_masker.compute_status_summary(
+            opponent_stats=opp_stats,
+            player_stats=plr_stats,
+            settings=masker_cfg,
+        )
+
+        badge_parts: list[str] = []
+        if self.config.opponent_username:
+            badge_parts.append(f"@{self.config.opponent_username}")
+        if self.config.opponent_manual_accuracy is not None:
+            badge_parts.append(f"{self.config.opponent_manual_accuracy:.0f}%")
+        if self.config.opponent_manual_rating is not None:
+            badge_parts.append(f"R{self.config.opponent_manual_rating}")
+        opp_badge = " · ".join(badge_parts) if badge_parts else None
+
+        if self._masker_win is not None and self._masker_win.winfo_exists():
+            self._masker_win.update_state(
+                enabled=bool(self.config.masker_enabled),
+                accuracy_gap=int(self.config.masker_accuracy_gap),
+                current_rating=cur_rat,
+                target_rating=target_rat,
+                brilliant_used=br_used,
+                brilliant_max=br_max,
+                player_best=plr_stats.best_moves,
+                opponent_best=opp_stats.best_moves,
+                opponent_badge=opp_badge,
+            )
+
+        if self._mini_masker_panel is not None and self._mini_masker_panel.winfo_exists():
+            self._mini_masker_panel.update_state(
+                enabled=bool(self.config.masker_enabled),
+                accuracy_gap=int(self.config.masker_accuracy_gap),
+                current_rating=cur_rat,
+                target_rating=target_rat,
+                brilliant_used=br_used,
+                brilliant_max=br_max,
+                player_best=plr_stats.best_moves,
+                opponent_best=opp_stats.best_moves,
+                opponent_badge=opp_badge,
+            )
+
+        if hasattr(self, "masker_overlay_btn"):
+            shown = self._masker_win is not None and self._masker_win.winfo_exists()
+            prefix = "● " if shown else "○ "
+            self.masker_overlay_btn.configure(text=f"{prefix}{self._t('masker_btn_overlay_show')}")
+
+    def _notify_masker_changed(self) -> None:
+        """Перезапускает анализ хода при изменении настроек адаптивной маскировки."""
+        state_text = (
+            f"{self._t('masker_toggle_on')} (+{self.config.masker_accuracy_gap}%)"
+            if self.config.masker_enabled
+            else self._t("masker_toggle_off")
+        )
+        self.detail_label.configure(text=state_text)
+        if self._engine_ready and self.tracker.is_player_turn() and not self.tracker.is_game_over():
+            self._request_engine_analysis(manual=self._manual_analysis_requested)
+
+    def _format_masker_detail(self, res: AnalysisResult, san: str) -> str:
+        """Формирует понятное пользователю пояснение выбора маскированного хода."""
+        cls_key = f"cls_{res.masker_classification or 'best'}"
+        cls_label = self._t(cls_key)
+        reason = res.masker_reason or ""
+        gap = self.config.masker_accuracy_gap
+        target_acc = f"{res.masker_target_accuracy:.1f}" if res.masker_target_accuracy is not None else "--"
+        best_san = res.best_move_san or "--"
+
+        if reason in ("rating_cooling_top5", "rating_cooling_deep"):
+            return self._t("masker_reason_rating_cooling", san=san, cls=cls_label, best=best_san)
+        if reason == "brilliant_limit_replaced":
+            return self._t("masker_reason_brilliant", san=san, cls=cls_label)
+        if reason == "best_parity_excellent":
+            return self._t("masker_reason_best_parity", san=san, cls=cls_label)
+        if reason == "anti_sterile_inaccuracy":
+            return self._t("masker_reason_inaccuracy", san=san, cls=cls_label)
+        if res.masker_applied:
+            return self._t("masker_reason_accuracy_gap", gap=gap, san=san, cls=cls_label, target=target_acc)
+        return self._t("masker_reason_optimal", gap=gap, san=san, cls=cls_label)
 
     # ------------------------------------------------------------------
     # Accuracy Limiter controls (тумблер + ползунок 0..100%)
@@ -1724,6 +2035,15 @@ class ChessAssistantApp:
         self.analyse_now_btn.configure(text=self._t("btn_analyse_now"))
         self.new_game_btn.configure(text=self._t("btn_new_game"))
         self.review_btn.configure(text=self._t("btn_game_review"))
+        if hasattr(self, "masker_overlay_btn"):
+            shown = self._masker_win is not None and self._masker_win.winfo_exists()
+            self.masker_overlay_btn.configure(
+                text=f"{'● ' if shown else '○ '}{self._t('masker_btn_overlay_show')}"
+            )
+        if self._masker_win is not None and self._masker_win.winfo_exists():
+            self._masker_win.set_lang(self.lang)
+        if self._mini_masker_panel is not None and self._mini_masker_panel.winfo_exists():
+            self._mini_masker_panel.set_lang(self.lang)
 
         self.tabs.tab(self.history_tab, text=self._t("tab_game"))
         self.tabs.tab(self.settings_tab, text=self._t("tab_settings"))
@@ -1976,6 +2296,8 @@ class ChessAssistantApp:
                 score_text=res.score_text,
                 best_uci=res.best_move_uci,
                 best_san=res.best_move_san,
+                complexity=res.position_complexity,
+                second_best_cp=res.second_best_side_cp,
             )
             self._refresh_accuracy_display()
 
@@ -2036,8 +2358,10 @@ class ChessAssistantApp:
         else:
             self._set_status("status_waiting_opponent", self._t("msg_wait_opponent"))
 
-        # Показываем пользователю пояснение, если сработало ослабление точности.
-        if self.config.accuracy_limit_enabled:
+        # Показываем пользователю пояснение работы маскировки Chess.com или ослабления точности.
+        if self.config.masker_enabled:
+            self.detail_label.configure(text=self._format_masker_detail(res, san))
+        elif self.config.accuracy_limit_enabled:
             if res.accuracy_limited and res.accuracy_move_percent is not None:
                 self.detail_label.configure(
                     text=self._t(
@@ -2063,6 +2387,7 @@ class ChessAssistantApp:
                 )
 
         self._refresh_board_view()
+        self._refresh_masking_ui()
         self._sync_mini_hud()
 
     def _update_sync_badge(self, matched: int) -> None:
@@ -2103,6 +2428,7 @@ class ChessAssistantApp:
             self._refresh_board_view()
             self._update_history_view()
             self._refresh_accuracy_display()
+            self._refresh_masking_ui()
             if self.tracker.is_game_over():
                 if self._engine_ready:
                     self.engine_worker.request_analysis(
@@ -2170,6 +2496,7 @@ class ChessAssistantApp:
                 self._clear_hint_display()
                 self._refresh_board_view()
             self._refresh_accuracy_display()
+            self._refresh_masking_ui()
             self.detail_label.configure(text=res.message)
             if self._engine_ready and not self.tracker.is_game_over():
                 if self.tracker.is_player_turn():
@@ -2264,6 +2591,8 @@ class ChessAssistantApp:
             enabled=bool(self.config.accuracy_limit_enabled),
             accuracy_percent=int(self.config.accuracy_limit_percent),
         )
+        masker_cfg = self._build_masker_settings()
+        opp_stats, plr_stats = self._build_opponent_and_player_stats()
         opp_prev_fen, opp_last_uci = self._get_opponent_last_move_info()
         game_ctx = self._build_game_score_context()
 
@@ -2274,6 +2603,9 @@ class ChessAssistantApp:
             opponent_prev_fen=opp_prev_fen,
             opponent_last_move_uci=opp_last_uci,
             game_context=game_ctx,
+            masker_settings=masker_cfg,
+            opponent_stats=opp_stats,
+            player_stats=plr_stats,
         )
 
     def _refresh_board_view(self) -> None:
@@ -2426,6 +2758,9 @@ class ChessAssistantApp:
             self._mini_win.withdraw()
         else:
             self.root.iconify()
+        masker_was_open = self._masker_win is not None and self._masker_win.winfo_exists()
+        if masker_was_open and self._masker_win is not None:
+            self._masker_win.withdraw()
 
         def _restore_window() -> None:
             if in_mini and self._mini_win is not None and self._mini_win.winfo_exists():
@@ -2434,6 +2769,9 @@ class ChessAssistantApp:
             else:
                 self.root.deiconify()
                 self.root.lift()
+            if masker_was_open and self._masker_win is not None and self._masker_win.winfo_exists():
+                self._masker_win.deiconify()
+                self._masker_win.lift()
 
         def _open_overlay() -> None:
             def _on_selected(region: BoardRegion) -> None:
@@ -2653,6 +2991,7 @@ class ChessAssistantApp:
         self._refresh_board_view()
         self._update_history_view()
         self._refresh_accuracy_display()
+        self._refresh_masking_ui()
         self.detail_label.configure(text=self._t("msg_undo_done"))
 
         if self._engine_ready and self.tracker.is_player_turn():
@@ -2662,7 +3001,10 @@ class ChessAssistantApp:
         self.tracker.reset_game()
         self._last_analysis = None
         self.review_tracker.reset()
+        self.chess_com_masker.reset_game()
+        self.engine_worker.reset_masker_game()
         self._refresh_accuracy_display()
+        self._refresh_masking_ui()
         self.best_move_san_label.configure(text="--")
         self.best_move_uci_label.configure(text="")
         self.eval_label.configure(text="0.00")
@@ -2728,6 +3070,16 @@ class ChessAssistantApp:
                 mini_board_visible=self._mini_board_visible,
                 accuracy_limit_enabled=bool(self.config.accuracy_limit_enabled),
                 accuracy_limit_percent=int(self.config.accuracy_limit_percent),
+                masker_enabled=bool(self.config.masker_enabled),
+                masker_accuracy_gap=int(self.config.masker_accuracy_gap),
+                masker_max_brilliant=int(self.config.masker_max_brilliant),
+                masker_overlay_visible=bool(self.config.masker_overlay_visible),
+                masker_overlay_x=self.config.masker_overlay_x,
+                masker_overlay_y=self.config.masker_overlay_y,
+                opponent_username=self.config.opponent_username,
+                opponent_manual_accuracy=self.config.opponent_manual_accuracy,
+                opponent_manual_rating=self.config.opponent_manual_rating,
+                opponent_manual_best_moves=self.config.opponent_manual_best_moves,
             ).normalized()
         except ValueError:
             messagebox.showerror(
@@ -3021,6 +3373,12 @@ class ChessAssistantApp:
             tree.see(children[-1])
 
     def _on_close(self) -> None:
+        if self._masker_win is not None and self._masker_win.winfo_exists():
+            try:
+                self._masker_win.destroy()
+            except tk.TclError:
+                pass
+            self._masker_win = None
         if self._review_win is not None and self._review_win.winfo_exists():
             try:
                 self._review_win.destroy()

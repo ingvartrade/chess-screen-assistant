@@ -23,6 +23,12 @@ from accuracy_limiter import (
     game_accuracy_percent,
     move_accuracy_percent,
 )
+from chess_com_masker import (
+    ChessComMasker,
+    ChessComMaskerSettings,
+    SideGameStats,
+    estimate_position_complexity,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -71,6 +77,18 @@ class AnalysisResult:
     opponent_prev_score_text: str | None = None
     opponent_prev_best_uci: str | None = None
     opponent_prev_best_san: str | None = None
+    # Поля модуля адаптивной маскировки под Chess.com
+    masker_applied: bool = False
+    masker_reason: str | None = None
+    masker_classification: str | None = None
+    masker_original_classification: str | None = None
+    masker_target_accuracy: float | None = None
+    masker_target_rating: int | None = None
+    masker_current_rating: int | None = None
+    masker_projected_rating: int | None = None
+    masker_projected_accuracy: float | None = None
+    position_complexity: float | None = None
+    second_best_side_cp: int | None = None
 
 
 @dataclass
@@ -89,6 +107,9 @@ class _AnalysisRequest:
     opponent_prev_fen: str | None = None
     opponent_last_move_uci: str | None = None
     game_context: GameScoreContext | None = None
+    masker_settings: ChessComMaskerSettings | None = None
+    opponent_stats: SideGameStats | None = None
+    player_stats: SideGameStats | None = None
 
 
 class EngineWorker:
@@ -102,6 +123,7 @@ class EngineWorker:
         on_result: Callable[[AnalysisResult], None],
         on_state_change: Callable[[EngineState], None],
         accuracy_limiter: AccuracyLimiter | None = None,
+        chess_com_masker: ChessComMasker | None = None,
     ) -> None:
         self._stockfish_path = stockfish_path
         self._threads = threads
@@ -109,6 +131,7 @@ class EngineWorker:
         self._on_result = on_result
         self._on_state_change = on_state_change
         self._accuracy_limiter = accuracy_limiter or AccuracyLimiter()
+        self._chess_com_masker = chess_com_masker or ChessComMasker()
 
         self._cmd_queue: queue.Queue[tuple[str, object]] = queue.Queue()
         self._stop_event = threading.Event()
@@ -142,6 +165,10 @@ class EngineWorker:
     def reconfigure(self, stockfish_path: str, threads: int, hash_mb: int) -> None:
         self._cmd_queue.put(("reconfigure", (stockfish_path, threads, hash_mb)))
 
+    def reset_masker_game(self) -> None:
+        """Сбрасывает состояние модуля маскировки Chess.com при старте новой партии."""
+        self._chess_com_masker.reset_game()
+
     def request_analysis(
         self,
         fen: str,
@@ -151,6 +178,9 @@ class EngineWorker:
         opponent_prev_fen: str | None = None,
         opponent_last_move_uci: str | None = None,
         game_context: GameScoreContext | None = None,
+        masker_settings: ChessComMaskerSettings | None = None,
+        opponent_stats: SideGameStats | None = None,
+        player_stats: SideGameStats | None = None,
     ) -> None:
         self._cmd_queue.put(
             (
@@ -163,6 +193,9 @@ class EngineWorker:
                     opponent_prev_fen=opponent_prev_fen,
                     opponent_last_move_uci=opponent_last_move_uci,
                     game_context=game_context,
+                    masker_settings=masker_settings,
+                    opponent_stats=opponent_stats,
+                    player_stats=player_stats,
                 ),
             )
         )
@@ -308,8 +341,19 @@ class EngineWorker:
             self._on_result(AnalysisResult(fen=req.fen, score_text=label))
             return
 
-        # Если включён режим ослабления точности (и это не фоновая оценка),
-        # запускаем MultiPV-анализ топ-N ходов и передаём выбор в AccuracyLimiter.
+        # Приоритет 1: Режим адаптивной маскировки под Chess.com (MultiPV + ChessComMasker).
+        masker_cfg = req.masker_settings
+        use_masker = (
+            masker_cfg is not None
+            and masker_cfg.enabled
+            and not req.eval_only
+        )
+        if use_masker and masker_cfg is not None:
+            self._run_masked_analysis(board, req, masker_cfg)
+            return
+
+        # Приоритет 2: Если включён существующий режим ослабления точности (и это не фоновая оценка),
+        # запускаем MultiPV-анализ топ-N ходов и передаём выбор в AccuracyLimiter (без изменений).
         acc_cfg = req.accuracy_config
         use_limiter = (
             acc_cfg is not None
@@ -334,14 +378,28 @@ class EngineWorker:
             best_san: str | None = None
             from_sq: int | None = None
             to_sq: int | None = None
+            complexity: float | None = None
+            score_text, score_cp, mate = _format_score(info.get("score"))
             if best_move is not None and best_move in board.legal_moves:
                 best_uci = best_move.uci()
                 best_san = board.san(best_move)
                 from_sq = best_move.from_square
                 to_sq = best_move.to_square
+                turn_is_white = board.turn == chess.WHITE
+                dummy = MoveCandidate(
+                    move_uci=best_uci,
+                    move_san=best_san or "",
+                    from_square=from_sq,
+                    to_square=to_sq,
+                    rank=1,
+                    score_cp=score_cp,
+                    mate=mate,
+                    side_cp=_score_to_side_cp(score_cp, mate, turn_is_white),
+                    side_mate=_score_to_side_mate(mate, turn_is_white),
+                )
+                complexity = estimate_position_complexity(board, [dummy])
 
             pv_san = _extract_pv_san(board, pv, max_plies=6)
-            score_text, score_cp, mate = _format_score(info.get("score"))
             depth = info.get("depth")
 
             self._on_result(
@@ -363,6 +421,127 @@ class EngineWorker:
                     recommended_to_square=to_sq,
                     recommended_pv_san=pv_san,
                     accuracy_limited=False,
+                    position_complexity=complexity,
+                )
+            )
+        except (chess.engine.EngineTerminatedError, chess.engine.EngineError, OSError) as exc:
+            self._handle_engine_failure(exc)
+
+    def _run_masked_analysis(
+        self,
+        board: chess.Board,
+        req: _AnalysisRequest,
+        masker_cfg: ChessComMaskerSettings,
+    ) -> None:
+        """Выполняет MultiPV-анализ Stockfish и фильтрует ход через ChessComMasker."""
+        if self._engine is None:
+            return
+
+        top_n = masker_cfg.resolve_top_n()
+        search_sec = max(0.35, req.movetime_ms / 1000.0)
+        limit = chess.engine.Limit(time=search_sec)
+
+        try:
+            raw_infos = self._engine.analyse(board, limit, multipv=top_n)
+            infos = raw_infos if isinstance(raw_infos, list) else [raw_infos]
+
+            candidates = _infos_to_candidates(board, infos)
+            if not candidates:
+                play_res = self._engine.play(board, limit)
+                if play_res.move is not None and play_res.move in board.legal_moves:
+                    score_text, score_cp, mate = _format_score(play_res.info.get("score"))
+                    candidates = [
+                        MoveCandidate(
+                            move_uci=play_res.move.uci(),
+                            move_san=board.san(play_res.move),
+                            from_square=play_res.move.from_square,
+                            to_square=play_res.move.to_square,
+                            rank=1,
+                            score_cp=score_cp,
+                            mate=mate,
+                            score_text=score_text,
+                            pv_san=[board.san(play_res.move)],
+                            depth=play_res.info.get("depth"),
+                            side_cp=_score_to_side_cp(score_cp, mate, board.turn == chess.WHITE),
+                            side_mate=_score_to_side_mate(mate, board.turn == chess.WHITE),
+                        )
+                    ]
+
+            if not candidates:
+                self._on_result(AnalysisResult(fen=req.fen, error="Не удалось получить ходы."))
+                return
+
+            engine_best = candidates[0]
+            complexity = estimate_position_complexity(board, candidates)
+            second_cp = candidates[1].side_cp if len(candidates) >= 2 else None
+
+            # Быстрая оценка хода соперника для точного обновления GameReviewTracker.
+            opp_quality: OpponentMoveQuality | None = None
+            if req.opponent_prev_fen and req.opponent_last_move_uci:
+                opp_quality = self._evaluate_opponent_last_move(
+                    opp_prev_fen=req.opponent_prev_fen,
+                    opp_move_uci=req.opponent_last_move_uci,
+                    current_best_white_cp=engine_best.score_cp,
+                    current_best_white_mate=engine_best.mate,
+                )
+
+            opp_stats = req.opponent_stats or SideGameStats()
+            plr_stats = req.player_stats or SideGameStats()
+
+            decision = self._chess_com_masker.select_move(
+                board=board,
+                candidates=candidates,
+                opponent_stats=opp_stats,
+                player_stats=plr_stats,
+                settings=masker_cfg,
+            )
+
+            sel = decision.selected
+            pv_san = sel.pv_san or _extract_pv_san(board, [], max_plies=6)
+
+            self._on_result(
+                AnalysisResult(
+                    fen=req.fen,
+                    # Истинный лучший ход движка сохраняется для объективного GameReviewTracker.
+                    best_move_uci=engine_best.move_uci,
+                    best_move_san=engine_best.move_san,
+                    from_square=engine_best.from_square,
+                    to_square=engine_best.to_square,
+                    score_text=engine_best.score_text,
+                    score_cp=engine_best.score_cp,
+                    mate=engine_best.mate,
+                    pv_san=engine_best.pv_san,
+                    depth=engine_best.depth,
+                    eval_only=False,
+                    # Выбранный маскированный ход — для визуализации стрелки и подсказки.
+                    recommended_move_uci=sel.move_uci,
+                    recommended_move_san=sel.move_san,
+                    recommended_from_square=sel.from_square,
+                    recommended_to_square=sel.to_square,
+                    recommended_pv_san=pv_san,
+                    accuracy_limited=decision.was_masked,
+                    accuracy_reason=decision.reason,
+                    accuracy_selected_rank=sel.rank,
+                    accuracy_cp_loss=sel.cp_loss,
+                    accuracy_move_percent=round(sel.move_accuracy, 1),
+                    accuracy_projected_game_percent=decision.projected_game_accuracy,
+                    opponent_prev_fen=opp_quality.prev_fen if opp_quality else None,
+                    opponent_prev_score_cp=opp_quality.prev_score_cp if opp_quality else None,
+                    opponent_prev_mate=opp_quality.prev_mate if opp_quality else None,
+                    opponent_prev_score_text=opp_quality.prev_score_text if opp_quality else None,
+                    opponent_prev_best_uci=opp_quality.prev_best_uci if opp_quality else None,
+                    opponent_prev_best_san=opp_quality.prev_best_san if opp_quality else None,
+                    masker_applied=decision.was_masked,
+                    masker_reason=decision.reason,
+                    masker_classification=decision.move_classification,
+                    masker_original_classification=decision.original_classification,
+                    masker_target_accuracy=decision.target_accuracy,
+                    masker_target_rating=decision.target_game_rating,
+                    masker_current_rating=decision.current_game_rating,
+                    masker_projected_rating=decision.projected_game_rating,
+                    masker_projected_accuracy=decision.projected_game_accuracy,
+                    position_complexity=complexity,
+                    second_best_side_cp=second_cp,
                 )
             )
         except (chess.engine.EngineTerminatedError, chess.engine.EngineError, OSError) as exc:

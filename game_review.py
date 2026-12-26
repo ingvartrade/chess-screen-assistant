@@ -5,10 +5,17 @@ from dataclasses import dataclass, field
 import chess
 
 from accuracy_limiter import (
+    MoveCandidate,
     estimate_rating_from_accuracy,
     eval_to_win_percent,
     game_accuracy_percent,
     move_accuracy_percent,
+)
+from chess_com_masker import (
+    MoveContribution,
+    SideGameStats,
+    compute_chess_com_game_rating,
+    is_brilliant_candidate,
 )
 
 
@@ -29,6 +36,8 @@ class CachedEval:
     score_text: str
     best_uci: str | None = None
     best_san: str | None = None
+    complexity: float | None = None
+    second_best_cp: int | None = None
 
 
 @dataclass
@@ -49,6 +58,9 @@ class MoveReviewEntry:
     accuracy: float = 100.0
     category: str = "best"
     evaluated: bool = False
+    complexity: float = 1.0
+    is_brilliant: bool = False
+    is_great: bool = False
 
 
 @dataclass
@@ -56,10 +68,14 @@ class SideReviewSummary:
     accuracy: float | None = None
     acpl: float | None = None
     estimated_elo: int | None = None
+    game_rating: int | None = None
+    brilliant_count: int = 0
+    great_count: int = 0
     total_moves: int = 0
     counts: dict[str, int] = field(
         default_factory=lambda: {cat: 0 for cat in MOVE_CATEGORIES}
     )
+    move_contributions: list[MoveContribution] = field(default_factory=list)
 
 
 def classify_move(win_drop: float, cp_loss: int, is_engine_best: bool) -> str:
@@ -113,8 +129,10 @@ class GameReviewTracker:
         score_text: str,
         best_uci: str | None = None,
         best_san: str | None = None,
+        complexity: float | None = None,
+        second_best_cp: int | None = None,
     ) -> bool:
-        """Cache evaluation for a FEN and backfill any pending move entries referencing it."""
+        """Кэширует оценку позиции FEN и пересчитывает ожидающие записи ходов."""
         prev = self._evals.get(fen)
         self._evals[fen] = CachedEval(
             score_cp=score_cp,
@@ -122,6 +140,10 @@ class GameReviewTracker:
             score_text=score_text,
             best_uci=best_uci if best_uci is not None else (prev.best_uci if prev else None),
             best_san=best_san if best_san is not None else (prev.best_san if prev else None),
+            complexity=complexity if complexity is not None else (prev.complexity if prev else None),
+            second_best_cp=(
+                second_best_cp if second_best_cp is not None else (prev.second_best_cp if prev else None)
+            ),
         )
         updated = False
         for entry in self._entries:
@@ -160,6 +182,8 @@ class GameReviewTracker:
             entry.best_uci = ev_before.best_uci
             entry.best_san = ev_before.best_san
             entry.eval_before_text = ev_before.score_text
+            if ev_before.complexity is not None:
+                entry.complexity = ev_before.complexity
 
         is_best = (
             ev_before is not None
@@ -167,13 +191,14 @@ class GameReviewTracker:
             and entry.move_uci == ev_before.best_uci
         )
 
-        # If player played exact engine #1 move, accuracy is 100% immediately even before post-eval arrives.
+        # Если сыгран точный лучший ход движка — точность 100%, сразу проверяем Brilliant / Great.
         if is_best and ev_before is not None:
             entry.eval_after_text = ev_after.score_text if ev_after else ev_before.score_text
             entry.win_drop = 0.0
             entry.cp_loss = 0
             entry.accuracy = 100.0
             entry.category = "best"
+            self._annotate_special_move(entry, ev_before)
             entry.evaluated = True
             return True
 
@@ -199,8 +224,62 @@ class GameReviewTracker:
             win_before, win_after, cp_loss=cp_loss, is_engine_best=False
         )
         entry.category = classify_move(win_drop, cp_loss, is_engine_best=False)
+        entry.is_brilliant = False
+        entry.is_great = False
         entry.evaluated = True
         return True
+
+    @staticmethod
+    def _annotate_special_move(entry: MoveReviewEntry, ev_before: CachedEval) -> None:
+        """Определяет признаки Brilliant (!!) и Great (!) для лучшего хода."""
+        entry.is_brilliant = False
+        entry.is_great = False
+        try:
+            board = chess.Board(entry.fen_before)
+            mv = chess.Move.from_uci(entry.move_uci)
+        except Exception:
+            return
+
+        best_cp = GameReviewTracker._effective_cp(ev_before, entry.is_white)
+        second_cp = (
+            ev_before.second_best_cp
+            if ev_before.second_best_cp is not None
+            else (best_cp - 40)
+        )
+        side_mate = None
+        if ev_before.mate is not None:
+            side_mate = ev_before.mate if entry.is_white else -ev_before.mate
+
+        cand = MoveCandidate(
+            move_uci=entry.move_uci,
+            move_san=entry.move_san,
+            from_square=mv.from_square,
+            to_square=mv.to_square,
+            rank=1,
+            score_cp=ev_before.score_cp,
+            mate=ev_before.mate,
+            score_text=ev_before.score_text,
+            side_cp=best_cp,
+            side_mate=side_mate,
+            cp_loss=0,
+            win_drop=0.0,
+            effective_drop=0.0,
+            move_accuracy=100.0,
+            is_forced_mate_for_us=(side_mate is not None and side_mate > 0),
+            is_mated_against_us=(side_mate is not None and side_mate < 0),
+        )
+        dummy_second = MoveCandidate(
+            move_uci=entry.move_uci,
+            move_san="",
+            from_square=mv.from_square,
+            to_square=mv.to_square,
+            rank=2,
+            side_cp=second_cp,
+        )
+        if is_brilliant_candidate(board, cand, [cand, dummy_second], entry.is_white):
+            entry.is_brilliant = True
+        elif (best_cp - second_cp) >= 85:
+            entry.is_great = True
 
     @staticmethod
     def _effective_cp(ev: CachedEval, is_white: bool) -> int:
@@ -240,4 +319,43 @@ class GameReviewTracker:
         for e in side_entries:
             if e.category in summary.counts:
                 summary.counts[e.category] += 1
+            if e.is_brilliant:
+                summary.brilliant_count += 1
+            if e.is_great:
+                summary.great_count += 1
+            summary.move_contributions.append(
+                MoveContribution(
+                    move_accuracy=e.accuracy,
+                    cp_loss=e.cp_loss,
+                    win_drop=e.win_drop,
+                    complexity=e.complexity,
+                    move_number=e.move_number,
+                )
+            )
+        summary.game_rating = compute_chess_com_game_rating(summary.move_contributions)
         return summary
+
+    def get_side_stats(
+        self,
+        is_white: bool,
+        prior_rating: int | None = None,
+    ) -> SideGameStats:
+        """Возвращает текущую статистику стороны в формате SideGameStats для ChessComMasker."""
+        summary = self.get_side_summary(is_white)
+        game_rating = compute_chess_com_game_rating(
+            summary.move_contributions, prior_rating=prior_rating
+        )
+        return SideGameStats(
+            accuracy=summary.accuracy,
+            game_rating=game_rating,
+            elo=summary.estimated_elo,
+            best_moves=summary.counts.get("best", 0),
+            brilliant_moves=summary.brilliant_count,
+            great_moves=summary.great_count,
+            inaccuracies=summary.counts.get("inaccuracy", 0),
+            mistakes=summary.counts.get("mistake", 0),
+            blunders=summary.counts.get("blunder", 0),
+            total_moves=summary.total_moves,
+            move_contributions=summary.move_contributions,
+            source="live",
+        )
