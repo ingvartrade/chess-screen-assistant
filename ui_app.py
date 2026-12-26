@@ -10,6 +10,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import chess
 
+from accuracy_limiter import AccuracyLimitConfig, GameScoreContext
 from board_tracker import BoardTracker, SyncResult, TrackerEvent
 from config import AppConfig, BoardRegion, DEFAULT_CONFIG_PATH, save_config
 from engine_worker import (
@@ -366,6 +367,11 @@ class ChessAssistantApp:
         self._mini_drag_x = 0
         self._mini_drag_y = 0
 
+        # Состояние тумблера и ползунка ослабления точности (0..100%)
+        self.acc_limit_enabled_var = tk.BooleanVar(value=bool(config.accuracy_limit_enabled))
+        self.acc_limit_percent_var = tk.IntVar(value=int(config.accuracy_limit_percent))
+        self._acc_slider_syncing = False
+
         self._setup_window()
         self._setup_styles()
         self._build_ui()
@@ -459,6 +465,20 @@ class ChessAssistantApp:
             background=[("selected", COLORS["sync_btn"])],
             foreground=[("selected", "#FFFFFF")],
         )
+        style.configure(
+            "Accuracy.Horizontal.TScale",
+            background=COLORS["amber"],
+            troughcolor=COLORS["panel_alt"],
+            borderwidth=0,
+            sliderthickness=14,
+        )
+        style.configure(
+            "AccuracyMuted.Horizontal.TScale",
+            background=COLORS["border"],
+            troughcolor=COLORS["panel_alt"],
+            borderwidth=0,
+            sliderthickness=14,
+        )
 
     def _build_ui(self) -> None:
         main = tk.Frame(self.root, bg=COLORS["bg"], padx=14, pady=12)
@@ -531,11 +551,11 @@ class ChessAssistantApp:
         )
         self.black_btn.pack(side=tk.LEFT)
 
-        # Right column: recommendation card, warning banner, controls, tabs.
+        # Right column: recommendation card, warning banner, controls, accuracy limiter, tabs.
         right = tk.Frame(main, bg=COLORS["bg"])
         right.grid(row=0, column=1, sticky="nsew")
         right.columnconfigure(0, weight=1)
-        right.rowconfigure(3, weight=1)
+        right.rowconfigure(4, weight=1)
 
         rec_card = tk.Frame(
             right,
@@ -867,9 +887,94 @@ class ChessAssistantApp:
         )
         self.review_btn.grid(row=4, column=1, sticky="ew", padx=(4, 0))
 
+        # Компактная карточка настройки функции ослабления точности (тумблер + ползунок 0-100%)
+        self.acc_limit_card = tk.Frame(
+            right,
+            bg=COLORS["panel"],
+            highlightthickness=1,
+            highlightbackground=COLORS["border"],
+            padx=10,
+            pady=7,
+        )
+        self.acc_limit_card.grid(row=3, column=0, sticky="ew", pady=(0, 8))
+        self.acc_limit_card.columnconfigure(0, weight=1)
+
+        acc_top_row = tk.Frame(self.acc_limit_card, bg=COLORS["panel"])
+        acc_top_row.grid(row=0, column=0, sticky="ew")
+
+        self.acc_toggle_btn = self._make_button(
+            acc_top_row,
+            "",
+            self._toggle_accuracy_limit,
+            bg=COLORS["btn"],
+            hover_bg=COLORS["btn_hover"],
+            fg=COLORS["text"],
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+        )
+        self.acc_toggle_btn.pack(side=tk.LEFT)
+
+        self.acc_mode_badge_lbl = tk.Label(
+            acc_top_row,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["text_muted"],
+            font=("Consolas", 9, "bold"),
+        )
+        self.acc_mode_badge_lbl.pack(side=tk.RIGHT)
+
+        acc_slider_row = tk.Frame(self.acc_limit_card, bg=COLORS["panel"], pady=4)
+        acc_slider_row.grid(row=1, column=0, sticky="ew")
+        acc_slider_row.columnconfigure(1, weight=1)
+
+        self.acc_slider_title_lbl = tk.Label(
+            acc_slider_row,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["text_muted"],
+            font=("Segoe UI", 8),
+        )
+        self.acc_slider_title_lbl.grid(row=0, column=0, sticky="w", padx=(0, 8))
+
+        self.acc_slider = ttk.Scale(
+            acc_slider_row,
+            from_=0,
+            to=100,
+            orient=tk.HORIZONTAL,
+            variable=self.acc_limit_percent_var,
+            command=self._on_accuracy_slider_drag,
+        )
+        self.acc_slider.grid(row=0, column=1, sticky="ew", padx=(0, 8))
+        self.acc_slider.bind("<ButtonRelease-1>", self._on_accuracy_slider_commit)
+        self.acc_slider.bind("<KeyRelease>", self._on_accuracy_slider_commit)
+
+        self.acc_slider_val_lbl = tk.Label(
+            acc_slider_row,
+            text=f"{self.config.accuracy_limit_percent}%",
+            bg=COLORS["panel"],
+            fg=COLORS["amber"],
+            font=("Consolas", 10, "bold"),
+            width=5,
+            anchor="e",
+        )
+        self.acc_slider_val_lbl.grid(row=0, column=2, sticky="e")
+
+        self.acc_hint_lbl = tk.Label(
+            self.acc_limit_card,
+            text="",
+            bg=COLORS["panel"],
+            fg=COLORS["text_muted"],
+            font=("Segoe UI", 8),
+            anchor="w",
+            justify=tk.LEFT,
+            wraplength=355,
+        )
+        self.acc_hint_lbl.grid(row=2, column=0, sticky="ew")
+
         # Tabs: History & Settings
         self.tabs = ttk.Notebook(right)
-        self.tabs.grid(row=3, column=0, sticky="nsew")
+        self.tabs.grid(row=4, column=0, sticky="nsew")
 
         self.history_tab = tk.Frame(self.tabs, bg=COLORS["panel"], padx=10, pady=8)
         self.settings_tab = tk.Frame(self.tabs, bg=COLORS["panel"], padx=10, pady=8)
@@ -1051,7 +1156,7 @@ class ChessAssistantApp:
         win.configure(bg=COLORS["border"])
 
         w = 316
-        h = 502 if self._mini_board_visible else 214
+        h = 532 if self._mini_board_visible else 242
         if self.config.mini_x is not None and self.config.mini_y is not None:
             pos_x, pos_y = self.config.mini_x, self.config.mini_y
         else:
@@ -1225,6 +1330,35 @@ class ChessAssistantApp:
         )
         self._mini_opp_acc.pack(side=tk.RIGHT)
 
+        # Компактная строка управления ослаблением точности прямо в Mini HUD
+        acc_lim_hud = tk.Frame(inner, bg=COLORS["panel"], pady=2)
+        acc_lim_hud.pack(fill=tk.X, pady=(0, 3))
+
+        self._mini_acc_toggle_btn = self._make_button(
+            acc_lim_hud,
+            "",
+            self._toggle_accuracy_limit,
+            bg=COLORS["btn"],
+            hover_bg=COLORS["btn_hover"],
+            fg=COLORS["text_muted"],
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=2,
+        )
+        self._mini_acc_toggle_btn.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._mini_acc_slider = ttk.Scale(
+            acc_lim_hud,
+            from_=0,
+            to=100,
+            orient=tk.HORIZONTAL,
+            variable=self.acc_limit_percent_var,
+            command=self._on_accuracy_slider_drag,
+        )
+        self._mini_acc_slider.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._mini_acc_slider.bind("<ButtonRelease-1>", self._on_accuracy_slider_commit)
+        self._mini_acc_slider.bind("<KeyRelease>", self._on_accuracy_slider_commit)
+
         # Two-row quick controls bar (fits cleanly at all Windows DPI scales)
         btn_bar = tk.Frame(inner, bg=COLORS["panel"])
         btn_bar.pack(fill=tk.X, pady=(4, 0))
@@ -1323,10 +1457,10 @@ class ChessAssistantApp:
         y = self._mini_win.winfo_y()
         if self._mini_board_visible:
             self._mini_board_frame.pack(fill=tk.BOTH, expand=True)
-            self._mini_win.geometry(f"316x502+{x}+{y}")
+            self._mini_win.geometry(f"316x532+{x}+{y}")
         else:
             self._mini_board_frame.pack_forget()
-            self._mini_win.geometry(f"316x214+{x}+{y}")
+            self._mini_win.geometry(f"316x242+{x}+{y}")
         self._mini_win.update_idletasks()
         self._sync_mini_hud()
         self._refresh_board_view()
@@ -1426,6 +1560,124 @@ class ChessAssistantApp:
         self._mini_white_btn.bind("<Leave>", lambda _e, b=w_bg: self._mini_white_btn.configure(bg=b))
         self._mini_black_btn.configure(text=self._t("black"), bg=bl_bg, fg=bl_fg)
         self._mini_black_btn.bind("<Leave>", lambda _e, b=bl_bg: self._mini_black_btn.configure(bg=b))
+        self._refresh_accuracy_limit_controls()
+
+    # ------------------------------------------------------------------
+    # Accuracy Limiter controls (тумблер + ползунок 0..100%)
+    # ------------------------------------------------------------------
+    def _toggle_accuracy_limit(self) -> None:
+        """Включает или выключает режим ослабления точности."""
+        new_state = not bool(self.config.accuracy_limit_enabled)
+        self.config.accuracy_limit_enabled = new_state
+        self.acc_limit_enabled_var.set(new_state)
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+        self._refresh_accuracy_limit_controls()
+        self._notify_accuracy_limit_changed()
+
+    def _on_accuracy_slider_drag(self, raw_val: str) -> None:
+        """Обновляет отображаемый процент точности в реальном времени при перетаскивании."""
+        if self._acc_slider_syncing:
+            return
+        try:
+            pct = max(0, min(100, int(round(float(raw_val)))))
+        except ValueError:
+            return
+        if pct == self.config.accuracy_limit_percent:
+            return
+        self._acc_slider_syncing = True
+        try:
+            self.config.accuracy_limit_percent = pct
+            self.acc_limit_percent_var.set(pct)
+            self._refresh_accuracy_limit_controls()
+        finally:
+            self._acc_slider_syncing = False
+
+    def _on_accuracy_slider_commit(self, _event: tk.Event | None = None) -> None:
+        """Сохраняет выбранное значение ползунка и обновляет рекомендацию хода."""
+        save_config(self.config, DEFAULT_CONFIG_PATH)
+        self._refresh_accuracy_limit_controls()
+        self._notify_accuracy_limit_changed()
+
+    def _refresh_accuracy_limit_controls(self) -> None:
+        """Синхронизирует внешний вид тумблера и ползунка в главном окне и Mini HUD."""
+        enabled = bool(self.config.accuracy_limit_enabled)
+        pct = int(self.config.accuracy_limit_percent)
+
+        # Кнопка-тумблер в главном окне
+        if enabled:
+            btn_text = f"● {self._t('acc_limit_title')}"
+            btn_bg = COLORS["amber"]
+            btn_hover = COLORS["amber_hover"]
+            btn_fg = "#18150D"
+            badge_text = self._t("acc_limit_mode_on", pct=pct)
+            badge_fg = COLORS["amber"]
+            scale_style = "Accuracy.Horizontal.TScale"
+        else:
+            btn_text = f"○ {self._t('acc_limit_title')}"
+            btn_bg = COLORS["btn"]
+            btn_hover = COLORS["btn_hover"]
+            btn_fg = COLORS["text"]
+            badge_text = self._t("acc_limit_mode_off")
+            badge_fg = COLORS["text_muted"]
+            scale_style = "AccuracyMuted.Horizontal.TScale"
+
+        self.acc_toggle_btn.configure(
+            text=btn_text,
+            bg=btn_bg,
+            activebackground=btn_hover,
+            fg=btn_fg,
+            activeforeground=btn_fg,
+        )
+        self.acc_toggle_btn.bind(
+            "<Enter>", lambda _e, b=self.acc_toggle_btn, h=btn_hover: b.configure(bg=h)
+        )
+        self.acc_toggle_btn.bind(
+            "<Leave>", lambda _e, b=self.acc_toggle_btn, c=btn_bg: b.configure(bg=c)
+        )
+        self.acc_mode_badge_lbl.configure(text=badge_text, fg=badge_fg)
+        self.acc_slider_val_lbl.configure(
+            text=f"{pct}%",
+            fg=COLORS["amber"] if enabled else COLORS["text_muted"],
+        )
+        self.acc_slider.configure(style=scale_style)
+
+        # Кнопка-тумблер и ползунок в Mini HUD
+        if self._mini_win is not None and self._mini_win.winfo_exists():
+            mini_text = (
+                self._t("mini_acc_on", pct=pct) if enabled else self._t("mini_acc_off")
+            )
+            m_bg = COLORS["amber"] if enabled else COLORS["btn"]
+            m_hover = COLORS["amber_hover"] if enabled else COLORS["btn_hover"]
+            m_fg = "#18150D" if enabled else COLORS["text_muted"]
+            self._mini_acc_toggle_btn.configure(
+                text=mini_text,
+                bg=m_bg,
+                activebackground=m_hover,
+                fg=m_fg,
+                activeforeground=m_fg,
+            )
+            self._mini_acc_toggle_btn.bind(
+                "<Enter>",
+                lambda _e, b=self._mini_acc_toggle_btn, h=m_hover: b.configure(bg=h),
+            )
+            self._mini_acc_toggle_btn.bind(
+                "<Leave>",
+                lambda _e, b=self._mini_acc_toggle_btn, c=m_bg: b.configure(bg=c),
+            )
+            self._mini_acc_slider.configure(style=scale_style)
+
+    def _notify_accuracy_limit_changed(self) -> None:
+        """Перезапускает расчёт хода при изменении настроек ослабления точности."""
+        state_label = (
+            self._t("acc_limit_mode_on", pct=self.config.accuracy_limit_percent)
+            if self.config.accuracy_limit_enabled
+            else self._t("acc_limit_mode_off")
+        )
+        self.detail_label.configure(
+            text=self._t("acc_limit_msg_updated", state=state_label)
+        )
+        if self._engine_ready and self.tracker.is_player_turn() and not self.tracker.is_game_over():
+            self._request_engine_analysis(manual=self._manual_analysis_requested)
 
     # ------------------------------------------------------------------
     # Language switching
@@ -1487,6 +1739,9 @@ class ChessAssistantApp:
             lbl.configure(text=self._t(key))
         self.save_settings_btn.configure(text=self._t("btn_save_settings"))
         self.low_pc_btn.configure(text=self._t("btn_low_pc"))
+        self.acc_slider_title_lbl.configure(text=self._t("acc_limit_slider_label"))
+        self.acc_hint_lbl.configure(text=self._t("acc_limit_hint"))
+        self._refresh_accuracy_limit_controls()
 
         self.status_label.configure(text=self._t(self._status_key))
         self._update_sync_badge(self._last_sync_matched)
@@ -1697,6 +1952,23 @@ class ChessAssistantApp:
 
     def _handle_analysis_result(self, res: AnalysisResult) -> None:
         if not res.error:
+            # Если оценка позиции до хода соперника ещё не была кэширована (например, при
+            # мгновенном 2-полуходовом ответе), сохраняем её для точного ревью соперника.
+            if (
+                res.opponent_prev_fen
+                and not self.review_tracker.has_eval(res.opponent_prev_fen)
+            ):
+                self.review_tracker.record_eval(
+                    fen=res.opponent_prev_fen,
+                    score_cp=res.opponent_prev_score_cp,
+                    mate=res.opponent_prev_mate,
+                    score_text=res.opponent_prev_score_text or "0.00",
+                    best_uci=res.opponent_prev_best_uci,
+                    best_san=res.opponent_prev_best_san,
+                )
+
+            # В GameReviewTracker всегда передаётся истинный лучший ход Stockfish (best_move_*),
+            # чтобы точность игрока и соперника оценивалась объективно.
             self.review_tracker.record_eval(
                 fen=res.fen,
                 score_cp=res.score_cp,
@@ -1740,8 +2012,9 @@ class ChessAssistantApp:
             self._sync_mini_hud()
             return
 
-        san = res.best_move_san or "--"
-        uci = res.best_move_uci or ""
+        # Отображаем выбранный ход (с учётом ослабления точности, если режим включён).
+        san = res.recommended_move_san or res.best_move_san or "--"
+        uci = res.recommended_move_uci or res.best_move_uci or ""
         self.best_move_san_label.configure(text=san)
         self.best_move_uci_label.configure(text=uci)
         self.eval_label.configure(text=res.score_text)
@@ -1752,7 +2025,8 @@ class ChessAssistantApp:
         else:
             self.depth_label.configure(text="")
 
-        pv_text = " ".join(res.pv_san) if res.pv_san else self._t("pv_none")
+        pv_moves = res.recommended_pv_san if res.recommended_pv_san else res.pv_san
+        pv_text = " ".join(pv_moves) if pv_moves else self._t("pv_none")
         self.pv_label.configure(text=self._t("pv_line", pv=pv_text))
 
         if not self._capture_running.is_set():
@@ -1761,6 +2035,32 @@ class ChessAssistantApp:
             self._set_status("status_your_turn", self._t("msg_best_move", san=san, uci=uci))
         else:
             self._set_status("status_waiting_opponent", self._t("msg_wait_opponent"))
+
+        # Показываем пользователю пояснение, если сработало ослабление точности.
+        if self.config.accuracy_limit_enabled:
+            if res.accuracy_limited and res.accuracy_move_percent is not None:
+                self.detail_label.configure(
+                    text=self._t(
+                        "acc_limit_status_limited",
+                        pct=self.config.accuracy_limit_percent,
+                        san=san,
+                        cp=res.accuracy_cp_loss,
+                        acc=f"{res.accuracy_move_percent:.0f}",
+                        best=res.best_move_san or "--",
+                    )
+                )
+            elif res.accuracy_reason in (
+                "only_best_preserves_win",
+                "defensive_position_best",
+                "kept_best_preserving_advantage",
+            ):
+                self.detail_label.configure(
+                    text=self._t(
+                        "acc_limit_status_optimal",
+                        pct=self.config.accuracy_limit_percent,
+                        san=san,
+                    )
+                )
 
         self._refresh_board_view()
         self._sync_mini_hud()
@@ -1933,15 +2233,47 @@ class ChessAssistantApp:
         self.best_move_san_label.configure(text="--")
         self.best_move_uci_label.configure(text="")
 
+    def _get_opponent_last_move_info(self) -> tuple[str | None, str | None]:
+        """Возвращает (FEN до последнего хода соперника, UCI последнего хода соперника)."""
+        board = self.tracker.get_board_copy()
+        if not board.move_stack:
+            return None, None
+        temp = board.copy(stack=True)
+        last_mv = temp.pop()
+        return temp.fen(), last_mv.uci()
+
+    def _build_game_score_context(self) -> GameScoreContext:
+        """Собирает текущую статистику точности обеих сторон за партию из GameReviewTracker."""
+        is_white = self.config.player_color == "white"
+        player_accs = self.review_tracker.get_side_move_accuracies(is_white)
+        opp_summary = self.review_tracker.get_side_summary(not is_white)
+        return GameScoreContext(
+            player_move_accuracies=player_accs,
+            opponent_avg_accuracy=opp_summary.accuracy,
+            opponent_estimated_elo=opp_summary.estimated_elo,
+        )
+
     def _request_engine_analysis(self, manual: bool = False) -> None:
         if not self._engine_ready:
             self._set_status("status_needs_check", self._t("msg_engine_not_ready"))
             return
         self._manual_analysis_requested = manual
         self._set_status("status_analysing", self._t("msg_calculating"))
+
+        acc_cfg = AccuracyLimitConfig(
+            enabled=bool(self.config.accuracy_limit_enabled),
+            accuracy_percent=int(self.config.accuracy_limit_percent),
+        )
+        opp_prev_fen, opp_last_uci = self._get_opponent_last_move_info()
+        game_ctx = self._build_game_score_context()
+
         self.engine_worker.request_analysis(
             fen=self.tracker.get_fen(),
             movetime_ms=self.config.movetime_ms,
+            accuracy_config=acc_cfg,
+            opponent_prev_fen=opp_prev_fen,
+            opponent_last_move_uci=opp_last_uci,
+            game_context=game_ctx,
         )
 
     def _refresh_board_view(self) -> None:
@@ -1950,8 +2282,16 @@ class ChessAssistantApp:
         hint_from = None
         hint_to = None
         if self._last_analysis is not None and self._last_analysis.fen == board.fen():
-            hint_from = self._last_analysis.from_square
-            hint_to = self._last_analysis.to_square
+            hint_from = (
+                self._last_analysis.recommended_from_square
+                if self._last_analysis.recommended_from_square is not None
+                else self._last_analysis.from_square
+            )
+            hint_to = (
+                self._last_analysis.recommended_to_square
+                if self._last_analysis.recommended_to_square is not None
+                else self._last_analysis.to_square
+            )
 
         self.board_canvas.set_state(
             board=board,
@@ -2386,6 +2726,8 @@ class ChessAssistantApp:
                 mini_x=self.config.mini_x,
                 mini_y=self.config.mini_y,
                 mini_board_visible=self._mini_board_visible,
+                accuracy_limit_enabled=bool(self.config.accuracy_limit_enabled),
+                accuracy_limit_percent=int(self.config.accuracy_limit_percent),
             ).normalized()
         except ValueError:
             messagebox.showerror(

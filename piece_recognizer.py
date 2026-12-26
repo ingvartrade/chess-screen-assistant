@@ -160,7 +160,9 @@ class PieceRecognizer:
             new_shapes[sym] = avg.astype(np.float32)
 
         self._shapes = new_shapes
-        self._color_thresh = 0.5 * (float(min(w_vals)) + float(max(b_vals)))
+        raw_thresh = 0.5 * (float(min(w_vals)) + float(max(b_vals)))
+        # Keep threshold safely bounded so slightly dimmer white pieces aren't misclassified as black.
+        self._color_thresh = max(125.0, min(172.0, raw_thresh))
         self._save()
         return True
 

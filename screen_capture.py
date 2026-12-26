@@ -190,6 +190,8 @@ class RegionSelectorOverlay:
 
         self._start_x: int | None = None
         self._start_y: int | None = None
+        self._start_root_x: int | None = None
+        self._start_root_y: int | None = None
         self._rect_id: int | None = None
         self._grid_ids: list[int] = []
         self._label_id: int | None = None
@@ -218,6 +220,8 @@ class RegionSelectorOverlay:
     def _on_press(self, event: tk.Event) -> None:
         self._start_x = event.x
         self._start_y = event.y
+        self._start_root_x = event.x_root
+        self._start_root_y = event.y_root
         if self._rect_id is not None:
             self._canvas.delete(self._rect_id)
         if self._label_id is not None:
@@ -263,8 +267,8 @@ class RegionSelectorOverlay:
 
         if self._label_id is not None:
             self._canvas.delete(self._label_id)
-        abs_x = x0 + self._offset_x
-        abs_y = y0 + self._offset_y
+        abs_x = min(self._start_root_x or 0, event.x_root)
+        abs_y = min(self._start_root_y or 0, event.y_root)
         self._label_id = self._canvas.create_text(
             x0 + 6,
             max(16, y0 - 16),
@@ -275,14 +279,21 @@ class RegionSelectorOverlay:
         )
 
     def _on_release(self, event: tk.Event) -> None:
-        if self._start_x is None or self._start_y is None:
+        if (
+            self._start_x is None
+            or self._start_y is None
+            or self._start_root_x is None
+            or self._start_root_y is None
+        ):
             self._cancel()
             return
 
-        x0, y0 = min(self._start_x, event.x), min(self._start_y, event.y)
-        x1, y1 = max(self._start_x, event.x), max(self._start_y, event.y)
-        width = x1 - x0
-        height = y1 - y0
+        rx0 = min(self._start_root_x, event.x_root)
+        ry0 = min(self._start_root_y, event.y_root)
+        rx1 = max(self._start_root_x, event.x_root)
+        ry1 = max(self._start_root_y, event.y_root)
+        width = rx1 - rx0
+        height = ry1 - ry0
 
         self._close()
         if width < 64 or height < 64:
@@ -291,8 +302,8 @@ class RegionSelectorOverlay:
             return
 
         region = BoardRegion(
-            left=int(x0 + self._offset_x),
-            top=int(y0 + self._offset_y),
+            left=int(rx0),
+            top=int(ry0),
             width=int(width),
             height=int(height),
         )

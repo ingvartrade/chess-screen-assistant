@@ -60,6 +60,9 @@ class AppConfig:
     mini_x: int | None = None
     mini_y: int | None = None
     mini_board_visible: bool = True
+    # Опциональная функция ослабления точности бота (выключена по умолчанию)
+    accuracy_limit_enabled: bool = False
+    accuracy_limit_percent: int = 80
 
     def normalized(self) -> AppConfig:
         color = self.player_color.lower().strip()
@@ -85,6 +88,8 @@ class AppConfig:
             mini_x=int(self.mini_x) if self.mini_x is not None else None,
             mini_y=int(self.mini_y) if self.mini_y is not None else None,
             mini_board_visible=bool(self.mini_board_visible),
+            accuracy_limit_enabled=bool(self.accuracy_limit_enabled),
+            accuracy_limit_percent=max(0, min(100, int(self.accuracy_limit_percent))),
         )
 
 
@@ -171,6 +176,12 @@ def load_config(path: Path = DEFAULT_CONFIG_PATH) -> AppConfig:
             mini_x=int(mini_x_raw) if mini_x_raw is not None else None,
             mini_y=int(mini_y_raw) if mini_y_raw is not None else None,
             mini_board_visible=bool(raw.get("mini_board_visible", defaults.mini_board_visible)),
+            accuracy_limit_enabled=bool(
+                raw.get("accuracy_limit_enabled", defaults.accuracy_limit_enabled)
+            ),
+            accuracy_limit_percent=int(
+                raw.get("accuracy_limit_percent", defaults.accuracy_limit_percent)
+            ),
         ).normalized()
     except (TypeError, ValueError):
         cfg = defaults

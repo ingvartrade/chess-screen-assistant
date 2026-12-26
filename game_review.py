@@ -4,7 +4,8 @@ from dataclasses import dataclass, field
 
 import chess
 
-from engine_worker import (
+from accuracy_limiter import (
+    estimate_rating_from_accuracy,
     eval_to_win_percent,
     game_accuracy_percent,
     move_accuracy_percent,
@@ -76,15 +77,6 @@ def classify_move(win_drop: float, cp_loss: int, is_engine_best: bool) -> str:
     if effective_drop <= 18.0:
         return "mistake"
     return "blunder"
-
-
-def estimate_rating_from_accuracy(accuracy: float | None) -> int | None:
-    if accuracy is None:
-        return None
-    # Smooth heuristic mapping (50% ~ 800, 75% ~ 1450, 90% ~ 2100, 98% ~ 2650).
-    acc = max(30.0, min(100.0, accuracy))
-    elo = 400.0 + ((acc - 30.0) / 70.0) ** 1.35 * 2400.0
-    return int(round(elo / 50.0) * 50)
 
 
 class GameReviewTracker:
@@ -222,6 +214,18 @@ class GameReviewTracker:
 
     def get_entries(self) -> list[MoveReviewEntry]:
         return list(self._entries)
+
+    def has_eval(self, fen: str) -> bool:
+        """Проверяет, сохранена ли уже оценка Stockfish для указанной позиции FEN."""
+        return fen in self._evals
+
+    def get_side_move_accuracies(self, is_white: bool) -> list[float]:
+        """Возвращает список точностей всех уже оценённых ходов выбранной стороны."""
+        return [
+            entry.accuracy
+            for entry in self._entries
+            if entry.is_white == is_white and entry.evaluated
+        ]
 
     def get_side_summary(self, is_white: bool) -> SideReviewSummary:
         side_entries = [e for e in self._entries if e.is_white == is_white and e.evaluated]

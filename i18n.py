@@ -139,6 +139,23 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "overlay_hint": "Выделите мышью ровно 8x8 область доски (Esc или ПКМ для отмены)",
         "mini_title": "Chess HUD",
         "mini_drag_hint": "Перетащите за верхнюю панель",
+        # Ослабление точности
+        "acc_limit_title": "Ослабление точности",
+        "acc_limit_toggle": "Включить ослабление точности",
+        "acc_limit_slider_label": "Целевая точность:",
+        "acc_limit_slider_hud": "Точн.",
+        "acc_limit_mode_off": "Выкл (макс. сила Stockfish)",
+        "acc_limit_mode_on": "Вкл ({pct}%)",
+        "acc_limit_hint": "Снижает точность ниже соперника, сохраняя победное преимущество.",
+        "acc_limit_status_limited": (
+            "Точность ({pct}%): выбран {san} (потеря {cp} cp, точн. {acc}%, лучший: {best})"
+        ),
+        "acc_limit_status_optimal": (
+            "Точность ({pct}%): оставлен лучший ход {san} для сохранения перевеса"
+        ),
+        "acc_limit_msg_updated": "Настройки ослабления точности обновлены ({state}).",
+        "mini_acc_off": "Точн: ВЫКЛ",
+        "mini_acc_on": "Точн: {pct}%",
     },
     "en": {
         "app_title": "Chess Screen Assistant",
@@ -272,6 +289,23 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "overlay_hint": "Drag to select the exact 8x8 chess board (Esc or right-click to cancel)",
         "mini_title": "Chess HUD",
         "mini_drag_hint": "Drag top bar to move",
+        # Accuracy limiter
+        "acc_limit_title": "Accuracy Limiter",
+        "acc_limit_toggle": "Enable accuracy limiter",
+        "acc_limit_slider_label": "Target accuracy:",
+        "acc_limit_slider_hud": "Acc.",
+        "acc_limit_mode_off": "Off (full Stockfish strength)",
+        "acc_limit_mode_on": "On ({pct}%)",
+        "acc_limit_hint": "Keeps move & game accuracy below opponent while preserving winning advantage.",
+        "acc_limit_status_limited": (
+            "Limiter ({pct}%): picked {san} (loss {cp} cp, acc {acc}%, best: {best})"
+        ),
+        "acc_limit_status_optimal": (
+            "Limiter ({pct}%): kept best move {san} to preserve advantage"
+        ),
+        "acc_limit_msg_updated": "Accuracy limiter settings updated ({state}).",
+        "mini_acc_off": "Acc: OFF",
+        "mini_acc_on": "Acc: {pct}%",
     },
     "pl": {
         "app_title": "Chess Screen Assistant",
@@ -405,6 +439,23 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "overlay_hint": "Zaznacz myszą dokładnie obszar 8x8 szachownicy (Esc lub PPM anuluje)",
         "mini_title": "Chess HUD",
         "mini_drag_hint": "Przeciągnij górny pasek",
+        # Ograniczenie dokładności
+        "acc_limit_title": "Ograniczenie dokładności",
+        "acc_limit_toggle": "Włącz ograniczenie dokładności",
+        "acc_limit_slider_label": "Docelowa dokładność:",
+        "acc_limit_slider_hud": "Dokł.",
+        "acc_limit_mode_off": "Wył. (pełna siła Stockfish)",
+        "acc_limit_mode_on": "Wł. ({pct}%)",
+        "acc_limit_hint": "Obniża dokładność poniżej rywala, zachowując przewagę do wygranej.",
+        "acc_limit_status_limited": (
+            "Limit ({pct}%): wybrano {san} (strata {cp} cp, dokł. {acc}%, najlepszy: {best})"
+        ),
+        "acc_limit_status_optimal": (
+            "Limit ({pct}%): zachowano najlepszy ruch {san}, aby utrzymać przewagę"
+        ),
+        "acc_limit_msg_updated": "Zaktualizowano ustawienia ograniczenia dokładności ({state}).",
+        "mini_acc_off": "Dokł: WYŁ",
+        "mini_acc_on": "Dokł: {pct}%",
     },
 }
 
